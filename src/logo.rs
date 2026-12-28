@@ -42,13 +42,13 @@ pub fn write_icon(file: &str) -> bool {
         let c = |r, g, b, a| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
         let tile = NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(824.0, 824.0));
         let t = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(tile, 186.0, 186.0);
-        let g = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &c(0.16, 0.10, 0.08, 1.0), &c(0.03, 0.03, 0.05, 1.0));
+        let g = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &c(0.15, 0.15, 0.15, 1.0), &c(0.02, 0.02, 0.02, 1.0));
         if let Some(g) = g { g.drawInBezierPath_angle(&t, 90.0) }
         let s = NSShadow::new();
-        s.setShadowColor(Some(&c(1.0, 0.42, 0.06, 0.95)));
+        s.setShadowColor(Some(&c(1.0, 1.0, 1.0, 0.3)));
         s.setShadowBlurRadius(90.0);
         s.set();
-        c(1.0, 0.96, 0.92, 1.0).setFill();
+        c(1.0, 1.0, 1.0, 1.0).setFill();
         path(NSRect::new(NSPoint::new(262.0, 385.0), NSSize::new(500.0, 270.0))).fill();
         Bool::YES
     });

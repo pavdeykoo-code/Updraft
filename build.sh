@@ -47,7 +47,7 @@ cat > Updraft.app/Contents/Info.plist <<'P'
 <key>CFBundleName</key><string>Updraft</string>
 <key>CFBundleExecutable</key><string>Updraft</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>5.1</string>
+<key>CFBundleShortVersionString</key><string>6.0</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Updraft listens for its name and for what you say to it. The listening happens on this Mac, and you can switch it off in its menu.</string>
 <key>CFBundleIconFile</key><string>updraft</string>

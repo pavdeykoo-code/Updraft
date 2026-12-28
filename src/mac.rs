@@ -60,6 +60,11 @@ extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateSystemWide() -> Ref;
+    fn AXUIElementSetMessagingTimeout(e: Ref, secs: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(e: Ref, name: *const c_void, out: *mut Ref) -> i32;
+    fn CFGetTypeID(r: Ref) -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CGEventCreate(s: Ref) -> Ref;
     fn CGEventGetLocation(e: Ref) -> Pt;
     fn CGEventCreateMouseEvent(s: Ref, kind: u32, p: Pt, button: u32) -> Ref;
@@ -265,6 +270,50 @@ fn screenshot() -> Result<Value, String> {
         Ok(d) if ok => Ok(json!([{"type":"image","data":base64(&d),"mimeType":"image/jpeg"}])),
         _ => Err("The screenshot failed.".into()),
     }
+}
+
+/// The screen as base64 JPEG, for a question about it.
+pub fn picture() -> Result<String, String> { screenshot().and_then(|v| v[0]["data"].as_str().map(String::from).ok_or("The screenshot failed.".into())) }
+
+/// The text selected in whatever app is in front.
+pub fn selected() -> Result<Option<String>, &'static str> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+    use objc2_foundation::{ns_string, NSArray, NSString};
+    if !unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() } { return Err("Needs Accessibility permission") }
+    unsafe fn get(e: Ref, name: &NSString) -> Option<Ref> {
+        let mut out = std::ptr::null_mut();
+        (unsafe { AXUIElementCopyAttributeValue(e, name as *const NSString as *const c_void, &mut out) } == 0 && !out.is_null()).then_some(out)
+    }
+    let told = unsafe {
+        let all = AXUIElementCreateSystemWide();
+        AXUIElementSetMessagingTimeout(all, 0.4);
+        let text = get(all, ns_string!("AXFocusedUIElement")).and_then(|f| {
+            let t = get(f, ns_string!("AXSelectedText"));
+            CFRelease(f);
+            t
+        }).and_then(|t| if CFGetTypeID(t) == CFStringGetTypeID() { Retained::from_raw(t as *mut NSString).map(|s| s.to_string()) } else { CFRelease(t); None });
+        CFRelease(all);
+        text
+    };
+    if let Some(t) = told.filter(|t| !t.trim().is_empty()) { return Ok(Some(t)) }
+    // Many apps don't tell: copy it, read it, and put back what was on the clipboard.
+    let p = NSPasteboard::generalPasteboard();
+    let before: Vec<Retained<NSPasteboardItem>> = p.pasteboardItems().map(|v| v.iter().map(|i| {
+        let n = NSPasteboardItem::new();
+        for t in i.types().iter() { if let Some(d) = i.dataForType(&t) { n.setData_forType(&d, &t); } }
+        n
+    }).collect()).unwrap_or_default();
+    let count = p.changeCount();
+    key(8, 0x100000);
+    for _ in 0..25 { if p.changeCount() != count { break } pause(20) }
+    if p.changeCount() == count { return Ok(None) }
+    pause(20);
+    let t = p.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string());
+    p.clearContents();
+    let back: Vec<Retained<objc2::runtime::ProtocolObject<dyn NSPasteboardWriting>>> = before.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
+    if !back.is_empty() { p.writeObjects(&NSArray::from_retained_slice(&back)); }
+    Ok(t.filter(|t| !t.trim().is_empty()))
 }
 
 fn act(name: &str, a: &Value, stop: &AtomicBool) -> Result<Value, String> {

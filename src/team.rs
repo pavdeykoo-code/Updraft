@@ -1,4 +1,5 @@
 //! Agents working together: handing out tasks, waiting for replies, background work, notes and memory.
+use crate::timers;
 use crate::connect::{self, Place};
 use crate::{agents, claude, skills, trace, App, Chat, Who};
 use objc2::{DefinedClass, MainThreadOnly};
@@ -51,6 +52,9 @@ pub fn tools(task: bool, depth: u8) -> Value {
         v.push(t("ask", "Give work to one or more agents, all at the same time, and wait for their replies.", json!({"jobs":jobs("Everything the agent needs to know, and what to send back.")}), &["jobs"]));
     }
     if !task {
+        v.push(t("remind", "Remind the user of something later: Updraft shows it and says it out loud. Give minutes from now, or at as HH:MM in 24-hour time. days says which day at is on: 0 today, 1 tomorrow, and so on; without it, the next time the clock shows that. If you need to know what day it is, call reminders first.", json!({"text":s,"minutes":{"type":"number"},"at":s,"days":n}), &["text"]));
+        v.push(t("reminders", "List the user's timers and reminders, and say what day and time it is now.", json!({}), &[]));
+        v.push(t("cancel_reminder", "Cancel a timer or reminder by its number.", json!({"number":n}), &["number"]));
         v.push(t("start", "Give agents work to do in the background. Answers at once; the user is told as each one finishes.", json!({"jobs":jobs("Everything the agent needs to know, and what to hand in.")}), &["jobs"]));
         v.push(t("check", "See how background work is going, and read what finished tasks handed in. task picks one by number.", json!({"task":n}), &[]));
         v.push(t("stop", "Stop a background task.", json!({"task":n}), &["task"]));
@@ -65,7 +69,7 @@ pub fn tools(task: bool, depth: u8) -> Value {
 }
 
 /// These only touch Updraft's own things, so they never need asking about. What the agents then do is still asked about.
-pub const FREE: [&str; 8] = ["skill", "remember", "forget", "tell", "ask", "start", "check", "stop"];
+pub const FREE: [&str; 11] = ["skill", "remember", "forget", "tell", "ask", "start", "check", "stop", "remind", "reminders", "cancel_reminder"];
 
 pub fn short(s: &str, n: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -95,6 +99,13 @@ impl App {
         let me = agents::get(&me);
         let said = match name.as_str() {
             "ask" => match self.ask(id, &req, &msg, &a["jobs"]) { Ok(()) => return, Err(e) => Err(e) },
+            "remind" if !task => match (a["minutes"].as_f64().map(|m| m * 60.0), a["at"].as_str().and_then(|t| timers::clock(t, a["days"].as_i64()))) {
+                (Some(m), _) if (1.0..=86400.0 * 366.0).contains(&m) => self.remind(m, &s("text")),
+                (None, Some(t)) => self.remind(t - timers::now(), &s("text")),
+                _ => Err("Give minutes from now, or at as HH:MM, at a time that is still to come.".into()),
+            },
+            "reminders" if !task => Ok(format!("It is {}.\n{}", timers::today(), timers::list())),
+            "cancel_reminder" if !task => timers::remove(a["number"].as_u64().unwrap_or(0)).map(|r| { self.plan_reminder(); format!("Cancelled: {}", if r.what.is_empty() { "the timer" } else { &r.what }) }),
             "start" if !task => self.start(id, &a["jobs"]),
             "check" if !task => Ok(self.progress(id, a["task"].as_u64())),
             "stop" if !task => self.stop_task(id, a["task"].as_u64().unwrap_or(0)),
@@ -216,6 +227,7 @@ impl App {
         let id = self.next();
         let mut c = Chat::new(id, agent);
         c.task = Some(task);
+        c.pics = self.ivars().pics.take();
         turns(&mut c);
         let mut all = self.ivars().chats.borrow_mut();
         all.push(c);

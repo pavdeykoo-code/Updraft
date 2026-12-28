@@ -12,6 +12,9 @@ pub static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 fn ns(s: &str) -> Retained<NSString> { NSString::from_str(s) }
 
+/// Short enough for the top of the box.
+pub fn brief(s: &str) -> String { if s.chars().count() > 30 { format!("{}…", s.chars().take(29).collect::<String>().trim_end()) } else { s.into() } }
+
 /// Runs `opener thing` once the process is gone. Waits ten seconds at most, and then leaves it.
 fn after(pid: u32, opener: &str, thing: &str) -> std::process::Command {
     let mut c = std::process::Command::new("/bin/sh");

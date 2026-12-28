@@ -1,9 +1,11 @@
 mod settings;
 mod studio;
+mod timers;
 mod agents;
 mod browser;
 mod claude;
 mod connect;
+mod extras;
 mod hotkey;
 mod login;
 mod logo;
@@ -80,6 +82,12 @@ define_class!(
             app().look_again();
         }
 
+        // Files dropped on the box go with the next message.
+        #[unsafe(method(draggingEntered:))]
+        fn drag_in(&self, d: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation { if extras::files(&d.draggingPasteboard()).is_empty() { NSDragOperation::None } else { NSDragOperation::Copy } }
+        #[unsafe(method(performDragOperation:))]
+        fn dropped(&self, d: &ProtocolObject<dyn NSDraggingInfo>) -> bool { app().take_files(extras::files(&d.draggingPasteboard())) }
+
         #[unsafe(method(cancelOperation:))]
         fn cancel(&self, _s: Option<&AnyObject>) { app().hide() }
 
@@ -127,6 +135,7 @@ define_class!(
                 let k = e.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
                 let action: Option<Sel> = match k.as_str() {
                     "c" => Some(sel!(copy:)),
+                    "v" if app().paste_picture() => return true.into(),
                     "v" => Some(sel!(paste:)),
                     "x" => Some(sel!(cut:)),
                     "a" => Some(sel!(selectAll:)),
@@ -170,6 +179,7 @@ struct Ui {
     bar: Retained<NSView>,
     question: Retained<NSTextField>,
     mode: Retained<NSButton>,
+    chip: Retained<NSButton>,
     wave: Retained<NSView>,
     bars: Vec<Retained<CALayer>>,
     rim: Retained<CALayer>,
@@ -223,7 +233,9 @@ const BOSSY: &str = "\n\n(What you say aloud is bossy. You are the strict boss w
 struct Ghost { view: Retained<NSTextField>, at: NSRange, left: f64 }
 
 /// What the empty box says in turn, after "Ask … anything". True: only makes sense with Mac control on.
-const HINTS: [(&str, bool); 9] = [
+const HINTS: [(&str, bool); 11] = [
+    ("Remind me in 20 minutes to stretch", false),
+    ("Drop a file here and ask about it", false),
     ("What's on my screen?", true),
     ("Open Roblox Studio for me", true),
     ("Press ⌘D and just say it", false),
@@ -270,12 +282,14 @@ struct Chat {
     ok_all: bool, // "allow for this reply" was pressed
     doing: String,
     news: Vec<String>,  // finished background work its claude hasn't been told about
+    pics: Vec<(String, String)>, // pictures for the next message
+    sent_pics: Vec<(String, String)>, // and with the last one, in case it has to go again
     later: Vec<String>, // finished background work to show once this reply is done
 }
 
 impl Chat {
     fn new(id: u64, agent: &str) -> Chat {
-        Chat { id, agent: agent.into(), task: None, pending: VecDeque::new(), proc_: None, gen: 0, session: None, sent: String::new(), turns: vec![], busy: false, ok_all: false, doing: String::new(), news: vec![], later: vec![] }
+        Chat { id, agent: agent.into(), task: None, pending: VecDeque::new(), proc_: None, gen: 0, session: None, sent: String::new(), turns: vec![], busy: false, ok_all: false, doing: String::new(), news: vec![], later: vec![], pics: vec![], sent_pics: vec![] }
     }
     fn depth(&self) -> u8 { self.task.as_ref().map_or(0, |t| t.depth) }
     /// Working, or waiting for its turn to.
@@ -326,6 +340,11 @@ struct Ivars {
     held: Cell<bool>, // waiting for the user to finish typing
     put_by: RefCell<String>, // half-typed words, back after the conversation
     speaker: Cell<usize>,
+    lit: Cell<f64>, // 0 a dark shadow around the box, 1 light
+    clips: RefCell<Vec<extras::Clip>>, // goes with the next message
+    pics: RefCell<Vec<(String, String)>>, // pictures for the message being sent
+    past: RefCell<Vec<String>>, // what was asked, for the arrow keys
+    back: Cell<usize>, // how far back they have gone
     muted: Cell<bool>, // the microphone, in a conversation
     stay: Cell<bool>, // don't shrink the box when the user looks away
     attitude: Cell<bool>, // bossy when it talks
@@ -383,6 +402,9 @@ define_class!(
         fn command(&self, _c: &NSControl, _t: &NSTextView, s: Sel) -> bool {
             if s == sel!(insertNewline:) { self.send(); return true.into() }
             if s == sel!(cancelOperation:) { self.hide(); return true.into() }
+            if s == sel!(moveUp:) { return self.recall(true).into() }
+            if s == sel!(moveDown:) { return self.recall(false).into() }
+            if s == sel!(insertTab:) { return self.complete().into() }
             false
         }
 
@@ -457,6 +479,14 @@ define_class!(
         fn restart_action(&self, _s: Option<&AnyObject>) { self.leave(true) }
         #[unsafe(method(quitApp:))]
         fn quit_action(&self, _s: Option<&AnyObject>) { self.leave(false) }
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_in(&self, _e: &NSEvent) { self.hover(true) }
+        #[unsafe(method(mouseExited:))]
+        fn mouse_out(&self, _e: &NSEvent) { self.hover(false) }
+        #[unsafe(method(dropClips:))]
+        fn drop_clips(&self, _s: Option<&AnyObject>) { self.ivars().clips.borrow_mut().clear(); self.show_clips() }
+        #[unsafe(method(remindTick))]
+        fn remind_tick(&self) { self.remind_due() }
         #[unsafe(method(settingsOpen:))]
         fn settings_action(&self, _s: Option<&AnyObject>) { self.settings_window() }
         #[unsafe(method(recordKey:))]
@@ -631,10 +661,11 @@ impl App {
         panel.setMovable(false); // dragging is done here, so the blur can follow the speed
         panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
         panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        panel.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
 
         let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), rect(0.0, 0.0, W, SMALL));
         glass.setCornerRadius(CORNER);
-        glass.setTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.03, 0.03, 0.045, 0.5)));
+        glass.setTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.03, 0.03, 0.03, 0.5)));
         let bg = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, W, SMALL));
         bg.setWantsLayer(true);
         bg.setLayerUsesCoreImageFilters(true);
@@ -655,7 +686,7 @@ impl App {
         glow.setCollectionBehavior(panel.collectionBehavior());
         glow.setAnimationBehavior(NSWindowAnimationBehavior::None);
         let glow_layer = CALayer::new();
-        glow_layer.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.45, 0.08, 1.0).CGColor()));
+        glow_layer.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 1.0).CGColor()));
         glow_layer.setShadowOpacity(0.62);
         glow_layer.setShadowRadius(17.0);
         glow_layer.setShadowOffset(NSSize::new(0.0, 0.0));
@@ -664,11 +695,11 @@ impl App {
         gv.setWantsLayer(true);
 
         let pin_top = NSAutoresizingMaskOptions::ViewMinYMargin;
-        // A warm haze inside the glass, strongest at the top.
+        // A faint light inside the glass, strongest at the top.
         let haze = CAGradientLayer::new();
         let col = |r: f64, g: f64, b: f64, a: f64| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor();
         unsafe {
-            let c = [col(1.0, 0.5, 0.15, 0.16), col(1.0, 0.3, 0.1, 0.045), col(0.2, 0.1, 0.3, 0.0)];
+            let c = [col(1.0, 1.0, 1.0, 0.055), col(1.0, 1.0, 1.0, 0.015), col(1.0, 1.0, 1.0, 0.0)];
             let a: Vec<&AnyObject> = c.iter().map(|c| &*(&**c as *const _ as *const AnyObject)).collect();
             haze.setColors(Some(&NSArray::from_slice(&a)));
             let _: () = msg_send![&*haze, setType: ns_string!("radial")];
@@ -678,7 +709,7 @@ impl App {
         haze.setFrame(rect(0.0, 0.0, W, SMALL));
         unsafe { let _: () = msg_send![&*haze, setAutoresizingMask: 2u32 | 16u32]; }
         let base = bg.layer().unwrap();
-        base.setBackgroundColor(Some(&col(0.02, 0.018, 0.03, 0.56)));
+        base.setBackgroundColor(Some(&col(0.02, 0.02, 0.02, 0.62)));
         base.setCornerRadius(CORNER);
         base.setMasksToBounds(true);
         base.insertSublayer_atIndex(&haze, 0);
@@ -687,8 +718,8 @@ impl App {
         let rim = CALayer::new();
         let rim_colors = CAGradientLayer::new();
         unsafe {
-            let c = [col(1.0, 0.55, 0.15, 0.0), col(1.0, 0.45, 0.1, 0.15), col(1.0, 0.6, 0.2, 1.0), col(1.0, 0.93, 0.8, 1.0),
-                col(1.0, 0.35, 0.25, 0.9), col(1.0, 0.45, 0.1, 0.15), col(1.0, 0.55, 0.15, 0.0)];
+            let c = [col(1.0, 1.0, 1.0, 0.12), col(1.0, 1.0, 1.0, 0.2), col(1.0, 1.0, 1.0, 0.75), col(1.0, 1.0, 1.0, 1.0),
+                col(1.0, 1.0, 1.0, 0.7), col(1.0, 1.0, 1.0, 0.2), col(1.0, 1.0, 1.0, 0.12)];
             let a: Vec<&AnyObject> = c.iter().map(|c| &*(&**c as *const _ as *const AnyObject)).collect();
             rim_colors.setColors(Some(&NSArray::from_slice(&a)));
             let _: () = msg_send![&*rim_colors, setType: ns_string!("conic")];
@@ -699,13 +730,13 @@ impl App {
         gv.layer().unwrap().addSublayer(&rim);
 
         let mark = NSImageView::imageViewWithImage(&logo::image(20.0), mtm);
-        mark.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.56, 0.2, 1.0)));
+        mark.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.95)));
         mark.setFrame(rect(20.0, SMALL - 30.0, 20.0, 14.0));
         mark.setAutoresizingMask(pin_top);
         bg.addSubview(&mark);
         let status = NSTextField::labelWithString(ns_string!("Updraft"), mtm);
         status.setFont(Some(&*unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) }));
-        status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.95, 0.9, 0.85)));
+        status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.8)));
         status.setFrame(rect(46.0, SMALL - 32.0, 240.0, 18.0));
         status.setAutoresizingMask(pin_top);
         bg.addSubview(&status);
@@ -729,21 +760,35 @@ impl App {
         icon(&stop, "stop.fill", "Stop");
         let control = self.button("", sel!(toggleControl:), W - 134.0, 26.0);
         icon(&control, "macbook", "Mac control");
-        let mode = self.button("", sel!(toggleMode:), W - 244.0, 104.0);
-        let tasks = self.button("", sel!(showTasks:), W - 292.0, 44.0);
+        let mode = self.button("", sel!(toggleMode:), W - 164.0, 26.0);
+        mode.setImagePosition(NSCellImagePosition::ImageOnly);
+        let tasks = self.button("", sel!(showTasks:), W - 212.0, 44.0);
         icon(&tasks, "square.stack.3d.up.fill", "Tasks your agents are doing");
         tasks.setImagePosition(NSCellImagePosition::ImageLeading);
-        tasks.setContentTintColor(Some(&NSColor::systemOrangeColor()));
-        let signin = self.button("Sign in", sel!(signIn:), W - 360.0, 62.0);
+        tasks.setContentTintColor(Some(&NSColor::labelColor()));
+        let signin = self.button("Sign in", sel!(signIn:), W - 280.0, 62.0);
         let fold = self.button("", sel!(toggleFold:), W - 44.0, 26.0);
         fold.setImagePosition(NSCellImagePosition::ImageOnly);
-        signin.setContentTintColor(Some(&NSColor::systemOrangeColor()));
+        signin.setContentTintColor(Some(&NSColor::labelColor()));
         for b in [&new, &copy, &stop, &signin, &tasks, &fold] {
             b.setHidden(true);
             bg.addSubview(b);
         }
         bg.addSubview(&control);
         bg.addSubview(&mode);
+        // What is attached to the next message; a click takes it off.
+        let chip = self.button("", sel!(dropClips:), W - 420.0, 130.0);
+        chip.setWantsLayer(true);
+        if let Some(l) = chip.layer() { l.setBackgroundColor(Some(&col(1.0, 1.0, 1.0, 0.12))); l.setCornerRadius(10.0) }
+        chip.setContentTintColor(Some(&NSColor::labelColor()));
+        chip.setToolTip(Some(ns_string!("Goes with your next message. Click to take it off.")));
+        chip.setHidden(true);
+        bg.addSubview(&chip);
+        // The small buttons only show while the mouse is over the box.
+        for b in [&new, &copy, &control, &mode] { b.setAlphaValue(0.0) }
+        let near = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), rect(0.0, 0.0, 0.0, 0.0),
+            NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect, Some(self), None) };
+        bg.addTrackingArea(&near);
         let mic = self.button("", sel!(talk:), W - 92.0, 32.0);
         mic.setFrame(rect(W - 92.0, SMALL - HEAD - 39.0, 32.0, 32.0));
         icon(&mic, "mic.fill", "Voice typing (⌘D)");
@@ -754,7 +799,7 @@ impl App {
         wave.setHidden(true);
         let bars: Vec<_> = (0..6).map(|i| {
             let l = CALayer::new();
-            l.setBackgroundColor(Some(&col(1.0, 0.56, 0.2, 1.0)));
+            l.setBackgroundColor(Some(&col(1.0, 1.0, 1.0, 0.9)));
             l.setCornerRadius(1.5);
             l.setFrame(rect(i as f64 * 6.0 + 2.0, 12.0, 3.0, 4.0));
             wave.layer().unwrap().addSublayer(&l);
@@ -762,7 +807,7 @@ impl App {
         }).collect();
         bg.addSubview(&wave);
 
-        // The talk button: a glowing disc with sound bars that move with whoever is speaking.
+        // The talk button: a white disc with sound bars that move with whoever is speaking.
         let orb = self.button("", sel!(converse:), W - 54.0, 36.0);
         orb.setFrame(rect(W - 54.0, SMALL - HEAD - 41.0, 36.0, 36.0));
         orb.setToolTip(Some(ns_string!("Talk with Updraft (⇧⌘D)")));
@@ -772,20 +817,16 @@ impl App {
         ol.setMasksToBounds(false);
         let disc = CAGradientLayer::new();
         unsafe {
-            let c = [col(1.0, 0.69, 0.32, 1.0), col(1.0, 0.40, 0.10, 1.0)];
+            let c = [col(1.0, 1.0, 1.0, 1.0), col(0.86, 0.86, 0.86, 1.0)];
             let a: Vec<&AnyObject> = c.iter().map(|c| &*(&**c as *const _ as *const AnyObject)).collect();
             disc.setColors(Some(&NSArray::from_slice(&a)));
         }
         disc.setFrame(rect(0.0, 0.0, 36.0, 36.0));
         disc.setCornerRadius(18.0);
-        disc.setShadowColor(Some(&col(1.0, 0.45, 0.08, 1.0)));
-        disc.setShadowOpacity(0.55);
-        disc.setShadowRadius(6.0);
-        disc.setShadowOffset(NSSize::new(0.0, 0.0));
         ol.addSublayer(&disc);
         let orb_bars: Vec<_> = ORB.iter().enumerate().map(|(i, h)| {
             let l = CALayer::new();
-            l.setBackgroundColor(Some(&col(0.09, 0.05, 0.03, 1.0)));
+            l.setBackgroundColor(Some(&col(0.05, 0.05, 0.05, 1.0)));
             l.setCornerRadius(1.1);
             l.setFrame(rect(8.9 + i as f64 * 4.0, 18.0 - h / 2.0, 2.2, *h));
             ol.addSublayer(&l);
@@ -908,7 +949,7 @@ impl App {
 
         let _ = self.ivars().ui.set(Ui {
             panel, input, status, scroll, text, copy, new, stop, signin, control, mic, bar, question, allow_all,
-            content: bg, mode, wave, bars, rim, rim_colors, brains, voices, naming, login, orb, orb_bars, mark, chev, tasks, fold, hint, gone, agent_menu, skill_menu, link_menu, glow, glow_layer, _item: item,
+            content: bg, mode, wave, bars, rim, rim_colors, brains, voices, naming, login, orb, orb_bars, mark, chev, tasks, fold, hint, gone, agent_menu, skill_menu, link_menu, glow, glow_layer, chip, _item: item,
         });
 
         let d = NSUserDefaults::standardUserDefaults();
@@ -970,6 +1011,7 @@ impl App {
         }
         hotkey::install(|n| app().shortcut(n));
         self.arm();
+        self.remind_due();
         if std::env::args().any(|a| a == "--quiet") || login::just_logged_in() { self.place() } else { self.show() }
         // --voice: with the voice panel open.
         if test().is_none() && std::env::args().any(|a| a == "--voice") { unsafe { let _: () = msg_send![self, performSelector: sel!(studioOpen:), withObject: None::<&AnyObject>, afterDelay: 0.6f64]; } }
@@ -987,6 +1029,8 @@ impl App {
                 self.converse();
             }
             hotkey::MUTE => self.mute(!i.muted.get()),
+            hotkey::PICKED => self.ask_picked(),
+            hotkey::SCREEN => self.ask_screen(),
             hotkey::TYPE => { if !self.ui().panel.isVisible() { self.show() } self.talk() }
             _ => {}
         }
@@ -1003,6 +1047,14 @@ impl App {
         self.idle();
     }
 
+    fn hover(&self, on: bool) {
+        let ui = self.ui();
+        for b in [&ui.new, &ui.copy, &ui.control, &ui.mode] {
+            let to = if on { 1.0 } else { 0.0 };
+            if reduce_motion() || test().is_some() { b.setAlphaValue(to) } else { unsafe { let a: Retained<AnyObject> = msg_send![&**b, animator]; let _: () = msg_send![&*a, setAlphaValue: to]; } }
+        }
+    }
+
     /// The microphone button mutes while there is a conversation, and is for voice typing otherwise.
     fn mic_look(&self) {
         let (i, ui) = (self.ivars(), self.ui());
@@ -1017,7 +1069,7 @@ impl App {
         };
         ui.mic.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(pic), Some(&NSString::from_str(&tip))).as_deref());
         ui.mic.setToolTip(Some(&NSString::from_str(&tip)));
-        ui.mic.setContentTintColor(Some(&*if muted { NSColor::systemRedColor() } else if on || i.talking.get() == Talk::On { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() }));
+        ui.mic.setContentTintColor(Some(&*if muted { NSColor::labelColor() } else if on || i.talking.get() == Talk::On { NSColor::labelColor() } else { NSColor::secondaryLabelColor() }));
         if hotkey::armed(hotkey::MUTE) != on && i.recording.get().is_none() { hotkey::set(hotkey::MUTE, settings::key(hotkey::MUTE).filter(|_| on).as_ref()); }
     }
 
@@ -1434,6 +1486,7 @@ impl App {
     fn letter_typed(&self) {
         let ui = self.ui();
         self.place_hint();
+        self.suggest();
         self.ivars().queued.set(false); // changed, so it isn't ready to go
         let now = ui.input.stringValue().to_string();
         let before = self.ivars().text_before.replace(now.clone());
@@ -1560,15 +1613,20 @@ impl App {
         let voiced = i.talking.get() == Talk::On || convo == Convo::Speaking;
         let t = i.clock.get() + n / 120.0;
         i.clock.set(t);
-        // Glow: calm at rest, breathing while working, following your voice while listening.
-        let (o, rad) = if voiced { (0.6 + 0.4 * i.level.get(), 16.0 + 12.0 * i.level.get()) }
-            else if live && !still { (0.72 + 0.2 * (t * 3.2).sin(), 19.0 + 4.0 * (t * 3.2).sin()) } else { (0.62, 17.0) };
+        // Around the box: a dark shadow at rest, light that breathes while working, following your voice while listening.
+        let want = if live { 1.0 } else { 0.0 };
+        let lit = if still { want } else { want - (want - i.lit.get()) * fade(0.94) };
+        let lit = if (want - lit).abs() < 0.01 { want } else { moving = true; lit };
+        i.lit.set(lit);
+        let (o, rad) = if voiced { (0.3 + 0.5 * i.level.get(), 14.0 + 12.0 * i.level.get()) }
+            else if live && !still { (0.34 + 0.1 * (t * 3.2).sin(), 16.0 + 3.0 * (t * 3.2).sin()) } else { (0.5, 15.0) };
         let sweep = live || i.rise.get() < 1.0 || t < SWEEP;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
+        ui.glow_layer.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(lit, lit, lit, 1.0).CGColor()));
         ui.glow_layer.setShadowOpacity(o as f32);
         ui.glow_layer.setShadowRadius(rad);
-        let bright = if live { 1.0 } else { ((SWEEP - t) / 0.5).clamp(0.0, 1.0).max(0.4) };
+        let bright = if live { 1.0 } else { ((SWEEP - t) / 0.5).clamp(0.0, 1.0).max(0.28) };
         ui.rim.setOpacity(bright as f32);
         if sweep && !still {
             let angle = -t * 3.4;
@@ -1604,11 +1662,15 @@ impl App {
         let i = self.ivars();
         let (on, go) = (i.control.get(), i.just_do.get());
         let ui = self.ui();
-        ui.control.setContentTintColor(Some(&*if on { NSColor::systemOrangeColor() } else { NSColor::tertiaryLabelColor() }));
+        ui.control.setContentTintColor(Some(&*if on { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() }));
         ui.control.setToolTip(Some(&NSString::from_str(if on { "Mac control is on" } else { "Mac control is off" })));
         ui.mode.setHidden(!on);
-        ui.mode.setTitle(&NSString::from_str(if go { "Just does it" } else { "Asks first" }));
-        ui.mode.setContentTintColor(Some(&*if go { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() }));
+        let how = if go { "Just does it" } else { "Asks first" };
+        ui.mode.setTitle(&NSString::from_str(how));
+        ui.mode.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(if go { "bolt.fill" } else { "hand.raised" }), Some(&NSString::from_str(how))).as_deref());
+        ui.mode.setImagePosition(NSCellImagePosition::ImageOnly); // setting the title brings the words back
+        ui.mode.setToolTip(Some(&NSString::from_str(how)));
+        ui.mode.setContentTintColor(Some(&*if go { NSColor::labelColor() } else { NSColor::secondaryLabelColor() }));
         for (n, b) in ui.brains.iter().enumerate() {
             b.setState(if n == i.brain.get() { NSControlStateValueOn } else { NSControlStateValueOff });
         }
@@ -1805,6 +1867,7 @@ impl App {
     fn gone(&self, how: u8) {
         self.ivars().away.set(how);
         if how & 1 != 0 { self.end_convo(); self.end_voice() }
+        if how == 0 { self.remind_due() }
         self.attend();
     }
 
@@ -2111,13 +2174,17 @@ impl App {
 
     fn send(&self) {
         let q = self.ui().input.stringValue().to_string().trim().to_string();
-        if q.is_empty() { return }
+        let clips = !self.ivars().clips.borrow().is_empty();
+        if q.is_empty() && !clips { return }
+        let q = if q.is_empty() { extras::ABOUT.to_string() } else { q };
+        self.recall_add(&q);
+        if self.quick(&q) { return }
         // "@Coder fix the door" hands it to Coder and leaves the box free. "@Coder" alone opens that chat.
         if let Some((a, what)) = agents::mentioned(&q) {
             self.end_convo();
             self.end_voice();
             self.set_text("");
-            return if what.is_empty() { self.open_agent(&a.id) } else { self.hand_over(&a, what) };
+            return if what.is_empty() { self.open_agent(&a.id) } else { let (_, more) = self.take_clips(); self.hand_over(&a, what + &more) };
         }
         if self.chat().active() {
             // One thing at a time: it stays in the box and goes when the present work is done.
@@ -2130,9 +2197,11 @@ impl App {
         self.ivars().folded.set(false);
         self.ivars().follow.set(true);
         let id = self.open_id();
+        let (names, more) = self.take_clips();
         self.edit(id, |c| {
             c.ok_all = false;
-            c.turns.push((Who::Me, q.clone()));
+            c.pics = self.ivars().pics.take();
+            c.turns.push((Who::Me, if names.is_empty() { q.clone() } else { format!("{q}\n+ {names}") }));
             c.turns.push((Who::Claude, String::new()));
             // Talking to a task directly: its answer stays here instead of going to whoever started it.
             if let Some(t) = &mut c.task { t.batch = Some(0); t.state = State::Working; t.began = Instant::now() }
@@ -2144,7 +2213,7 @@ impl App {
             self.ivars().shh.set(false);
             self.ivars().said.set((usize::MAX, 0));
         }
-        let q = skills::called(&q).unwrap_or(q);
+        let q = extras::spelled_out(skills::called(&q).unwrap_or(q)) + &more;
         self.deliver(id, if aloud { q + SPOKEN + if self.ivars().attitude.get() { BOSSY } else { "" } } else { q });
         self.render();
     }
@@ -2194,9 +2263,10 @@ impl App {
             if !news.is_empty() { q = format!("<finished-tasks>\n{}\n</finished-tasks>\n\n{q}", news.join("\n\n")) }
         }
         self.edit(id, |c| c.sent = q.clone());
+        let pics = self.edit(id, |c| { c.sent_pics = std::mem::take(&mut c.pics); c.sent_pics.clone() }).unwrap_or_default();
         let mut r = self.ensure(id);
         if r.is_ok() {
-            r = self.edit(id, |c| c.proc_.as_mut().unwrap().send(&q).map_err(|e| format!("Couldn't reach claude: {e}"))).unwrap_or(Ok(()));
+            r = self.edit(id, |c| c.proc_.as_mut().unwrap().send(&q, &pics).map_err(|e| format!("Couldn't reach claude: {e}"))).unwrap_or(Ok(()));
         }
         if let Err(e) = r {
             return self.finish(id, Some(e));
@@ -2281,6 +2351,7 @@ impl App {
             // Claude Code clears old chats away after a while. Ask again in a new one.
             if lost {
                 let q = std::mem::take(&mut c.sent);
+                c.pics = std::mem::take(&mut c.sent_pics);
                 let old: Vec<String> = c.turns.iter().rev().skip_while(|t| t.0 != Who::Me).skip(1).filter(|t| t.0 != Who::Action && !t.1.is_empty()).take(12)
                     .map(|t| format!("{}: {}", if t.0 == Who::Me { "User" } else { "You" }, team::short(&t.1, 800))).collect();
                 if old.is_empty() { return Some(q) }
@@ -2398,7 +2469,7 @@ impl App {
         let (all, live) = { let v = self.ivars().chats.borrow(); (v.iter().any(|c| c.task.is_some()), v.iter().filter(|c| c.task.is_some() && c.active()).count()) };
         ui.tasks.setHidden(!all);
         ui.tasks.setTitle(&NSString::from_str(&if live > 0 { format!(" {live}") } else { String::new() }));
-        ui.tasks.setContentTintColor(Some(&*if live > 0 { NSColor::systemOrangeColor() } else { NSColor::secondaryLabelColor() }));
+        ui.tasks.setContentTintColor(Some(&*if live > 0 { NSColor::labelColor() } else { NSColor::secondaryLabelColor() }));
         if busy { ui.signin.setHidden(true) }
     }
 
@@ -2428,11 +2499,11 @@ impl App {
             if s.is_empty() { continue }
             n += 1;
             if n > 1 { put(if *who == Who::Me { "\n\n\n" } else { "\n\n" }, &plain, &label) }
-            if *who == Who::Me { put(s, &small, &NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.66, 0.38, 0.9)); continue }
+            if *who == Who::Me { put(s, &small, &NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.5)); continue }
             if *who == Who::Action {
                 // Shown exactly as it will run, never as markdown.
                 let (head, body) = s.split_once('\n').unwrap_or((s, ""));
-                put(head, &small, &NSColor::systemOrangeColor());
+                put(head, &small, &NSColor::labelColor());
                 put(&format!("\n{body}"), &mono, &label);
                 continue;
             }
@@ -2486,6 +2557,70 @@ impl App {
     }
 
     /// Real screenshots over a backdrop of our own, so nothing else on the screen is captured.
+    /// Things that go along with a message, commands, history and reminders. Never touches the real clipboard.
+    fn extrastest(&self, dir: &str) {
+        let ui = self.ui();
+        let check = |name: &str, ok: bool| println!("{} {name}", if ok { "PASS" } else { "FAIL" });
+        let ask = |s: &str| { self.set_text(s); self.send(); self.wait(20.0, || !self.busy()) };
+        let last = || self.chat().turns.last().map(|t| t.1.clone()).unwrap_or_default();
+        let text = || ui.input.stringValue().to_string();
+        let status = || ui.status.stringValue().to_string();
+        self.new_chat();
+        self.hover(false);
+        check("small buttons hide until the mouse is over the box", ui.new.alphaValue() == 0.0 && ui.control.alphaValue() == 0.0 && { self.hover(true); ui.new.alphaValue() == 1.0 && ui.mode.alphaValue() == 1.0 });
+        let d = std::path::Path::new(&std::env::var("UPDRAFT_HOME").unwrap()).join("drop");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("door.lua"), "print('door')").unwrap();
+        std::fs::write(d.join("dot.png"), b"\x89PNG").unwrap();
+        let p = NSPasteboard::pasteboardWithUniqueName();
+        let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = ["door.lua", "dot.png"].iter().map(|n| ProtocolObject::from_retained(NSURL::fileURLWithPath(&NSString::from_str(d.join(n).to_str().unwrap())))).collect();
+        p.writeObjects(&NSArray::from_retained_slice(&urls));
+        let f = extras::files(&p);
+        p.clearContents();
+        check("dropped files are taken", f.len() == 2 && self.take_files(f) && !ui.chip.isHidden() && ui.chip.title().to_string().starts_with("2 things"));
+        self.wait(0.4, || false);
+        own_windows_png(&[ui.panel.windowNumber(), ui.glow.windowNumber()], &format!("{dir}/look-10-chip.png"));
+        ask("pics");
+        check("they go with the message, once", last() == "1 pictures, door True" && ui.chip.isHidden() && self.chat().turns[0].1 == "pics\n+ door.lua, dot.png");
+        ask("pics");
+        check("and not with the next", last() == "0 pictures, door False");
+        self.attach_words("some words");
+        check("selected text shows on the box", ui.chip.title().to_string().starts_with("Selected text"));
+        unsafe { let _: () = msg_send![self, dropClips: None::<&AnyObject>]; }
+        check("a click takes it off", ui.chip.isHidden() && self.ivars().clips.borrow().is_empty());
+        self.attach_words("teh door");
+        ask("/fix");
+        check("a command is spelled out for Claude", last().contains("Fix the mistakes in this") && last().contains("teh door"));
+        check("up brings back earlier questions", self.recall(true) && text() == "/fix" && self.recall(true) && text() == "pics" && self.recall(false) && text() == "/fix" && self.recall(false) && text().is_empty());
+        self.set_text("my own words");
+        check("but never over your own words", !self.recall(true) && text() == "my own words");
+        self.set_text("/ti");
+        self.suggest();
+        check("commands show while you type, and Tab finishes them", status().starts_with("/timer") && self.complete() && text() == "/timer ");
+        self.set_text("12*45");
+        self.suggest();
+        check("sums are answered as you type", status() == "= 540");
+        self.set_text("hello");
+        self.suggest();
+        check("and make way again", !status().starts_with('='));
+        let n = self.chat().turns.len();
+        self.ivars().told.borrow_mut().clear();
+        ask("remind me in 2 seconds to stretch");
+        check("a plain reminder is set at once", self.chat().turns.len() == n + 2 && last() == "Okay, in 2 seconds: stretch." && timers::all().len() == 1);
+        check("it comes back on time, out loud", self.wait(6.0, || last() == "**Reminder:** stretch") && timers::all().is_empty() && self.ivars().told.borrow().iter().any(|s| s.contains("Reminder. stretch.")));
+        ask(r#"use team remind {"text":"eat","minutes":60} && use team reminders {}"#);
+        let clash = ui.mode.imagePosition() == NSCellImagePosition::ImageOnly;
+        check("the mode button is only its picture", clash);
+        check("Claude can set reminders", last().contains("**eat** in 1 hour") || last().contains("**eat** in 59 minutes"));
+        own_windows_png(&[ui.panel.windowNumber(), ui.glow.windowNumber()], &format!("{dir}/look-10-chat.png"));
+        let id = timers::all()[0].id;
+        ask(&format!(r#"use team cancel_reminder {{"number":{id}}}"#));
+        check("and cancel them", last().contains("Cancelled: eat") && timers::all().is_empty());
+        ask("/help");
+        check("/help lists the commands and shortcuts", last().contains("`/timer`") && last().contains("ask about selected text") && hotkey::armed(hotkey::PICKED) && hotkey::armed(hotkey::SCREEN));
+        self.ivars().told.borrow_mut().clear();
+    }
+
     fn look(&self, dir: &str) {
         let mtm = self.mtm();
         let ui = self.ui();
@@ -3179,6 +3314,7 @@ impl App {
             self.retune(studio::PLAIN);
             check("back to normal", studio::load() == studio::PLAIN && told() == "try af_heart");
         }
+        self.extrastest(dir);
         ask("signedout");
         self.wait(20.0, idle);
         check("offers sign-in", !ui.signin.isHidden());
@@ -3378,6 +3514,11 @@ fn main() {
         held: Cell::new(false),
         put_by: RefCell::new(String::new()),
         speaker: Cell::new(0),
+        lit: Cell::new(0.0),
+        clips: RefCell::new(Vec::new()),
+        pics: RefCell::new(Vec::new()),
+        past: RefCell::new(Vec::new()),
+        back: Cell::new(0),
         muted: Cell::new(false),
         stay: Cell::new(false),
         attitude: Cell::new(false),
@@ -3403,7 +3544,9 @@ fn main() {
     });
     let this: Retained<App> = unsafe { msg_send![super(this), init] };
     APP.with(|a| { let _ = a.set(this.clone()); });
+    NSUserDefaults::standardUserDefaults().setInteger_forKey(-1, ns_string!("AppleAccentColor")); // graphite, in Updraft only
     let nsapp = NSApplication::sharedApplication(mtm);
+    nsapp.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     nsapp.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     nsapp.setDelegate(Some(ProtocolObject::from_ref(&*this)));
     nsapp.run();

@@ -74,7 +74,7 @@ impl App {
             let s = unsafe { NSSlider::sliderWithValue_minValue_maxValue_target_action(self.ivars().tuned.get()[n], k.3, k.4, Some(self), Some(sel!(studioKnob:)), mtm) };
             s.setContinuous(false); // once, on letting go
             s.setTag(n as isize);
-            s.setTrackFillColor(Some(&NSColor::systemOrangeColor()));
+            s.setTrackFillColor(Some(&NSColor::labelColor()));
             s.setAccessibilityLabel(Some(&ns(k.0)));
             s.setFrame(crate::rect(66.0, y + 12.0, 312.0, 24.0));
             v.addSubview(&s);

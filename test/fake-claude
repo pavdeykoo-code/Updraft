@@ -35,6 +35,9 @@ for line in sys.stdin:
     if q.startswith("From "): q = q.split("\n", 1)[1]
     aloud = "\n\n(This is a spoken conversation" in q; q = q.split("\n\n(This is a spoken")[0]
     if q == "repeat": words(whole); continue
+    c = m["message"]["content"]; first = c[0]["text"]
+    if first.startswith("pics"): words(f"{sum(x['type'] == 'image' for x in c)} pictures, door {'door' in first}"); continue
+    if first.startswith("Fix the mistakes"): words(first); continue
     if q == "prompt": words(sys.argv[sys.argv.index("--system-prompt")+1]); continue
     if q == "nap": time.sleep(2.5); words("rested"); continue
     if q.startswith("use "):

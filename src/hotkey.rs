@@ -40,12 +40,16 @@ pub const OPEN: usize = 0;
 pub const TALK: usize = 1;
 pub const MUTE: usize = 2;
 pub const TYPE: usize = 3;
+pub const PICKED: usize = 4;
+pub const SCREEN: usize = 5;
 /// What a shortcut does, and what it is until the user changes it.
-pub const JOBS: [(&str, Option<(u32, u32, &str)>); 4] = [
+pub const JOBS: [(&str, Option<(u32, u32, &str)>); 6] = [
     ("Open or hide the box", Some((32, CTRL | SHIFT, "U"))),
     ("Start or stop talking", None),
     ("Mute while talking", Some((46, CTRL | SHIFT, "M"))),
     ("Type with your voice", None),
+    ("Ask about selected text", Some((1, CTRL | SHIFT, "S"))),
+    ("Ask about the screen", Some((14, CTRL | SHIFT, "E"))),
 ];
 
 const FKEYS: [u32; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];

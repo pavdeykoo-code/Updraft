@@ -2,7 +2,7 @@
 
 **A fast pop-up box for Claude on your Mac.** Press **⌃⇧U** or say **"Hey Updraft"**, ask for something, and get back to what you were doing. No switching apps.
 
-![The Updraft box listening](docs/updraft.png)
+![The Updraft box](docs/updraft.png)
 
 Updraft is a small native app written in Rust, with a Swift helper for speech. It runs on top of [Claude Code](https://claude.com/claude-code), so it uses the Claude account you already have.
 
@@ -10,9 +10,13 @@ Updraft is a small native app written in Rust, with a Swift helper for speech. I
 
 ## What it does
 
-- **Pops up anywhere.** A dark glass box with an orange glow that you can drag around. It shrinks when you look away and comes back when there's an answer.
+- **Pops up anywhere.** A small black-and-white glass box that you can drag around. Its buttons stay out of sight until your mouse is over it. It shrinks when you look away and comes back when there's an answer.
 - **Hands-free.** Say "Hey Updraft" to start talking. It answers out loud, and stops the moment you talk over it. Mute yourself with one button.
 - **Your kind of voice.** Pick from nine voices and change the pitch, speed, tone and echo.
+- **Timers and reminders.** "Remind me in 20 minutes to stretch." It shows up and says it out loud.
+- **Ask about anything you see.** Select text in any app and press **⌃⇧S**, or press **⌃⇧E** to ask about the screen.
+- **Drop files in.** Drag files onto the box, or paste a picture, and ask about them.
+- **Quick commands and sums.** Type `/` for commands like `/fix` and `/explain`, or `12*45` for the answer as you type.
 - **Voice typing.** Speech is turned into text on your Mac, not in the cloud.
 - **Uses your Mac.** It can look at the screen, click, type and open apps. It waits while you're typing.
 - **Has its own browser** for websites, separate from yours.
@@ -53,9 +57,13 @@ This puts Updraft in the `Applications` folder inside your home folder and opens
 | Press **⌃⇧U** | Open or hide the box |
 | Say **"Hey Updraft"** | Start talking, hands-free |
 | Press **⌃⇧M** while talking | Mute or unmute your microphone |
+| Press **⌃⇧S** | Ask about the text you selected |
+| Press **⌃⇧E** | Ask about the screen |
+| Press **↑** in the empty box | Bring back what you asked before |
+| Type **/** then **Tab** | Pick a quick command (`/help` lists them) |
 | Press **⌘D** in the box | Type with your voice |
 | Press **⌘,** in the box | Open the settings |
-| Click the round orange button | Have a spoken conversation |
+| Click the round white button | Have a spoken conversation |
 | Click the name in the box | Switch agents, change the voice, restart or quit |
 | Click the menu bar icon | Settings, voice, skills and connections |
 

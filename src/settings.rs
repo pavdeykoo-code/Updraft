@@ -89,7 +89,7 @@ impl App {
         if let Some(o) = &*self.ivars().settings.borrow() {
             for (n, b) in o.keys.iter().enumerate() {
                 b.setTitle(&ns(&if now == Some(n) { "Press keys…".into() } else { key(n).map_or("Not set".into(), |k| k.label()) }));
-                b.setContentTintColor(if now == Some(n) { Some(NSColor::systemOrangeColor()) } else { None }.as_deref());
+                b.setContentTintColor(if now == Some(n) { Some(NSColor::labelColor()) } else { None }.as_deref());
             }
         }
     }
@@ -108,7 +108,7 @@ impl App {
 
     pub fn settings_view(&self) -> Retained<NSView> {
         let (i, mtm) = (self.ivars(), self.mtm());
-        let v = NSView::initWithFrame(NSView::alloc(mtm), crate::rect(0.0, 0.0, WIDE, 356.0));
+        let v = NSView::initWithFrame(NSView::alloc(mtm), crate::rect(0.0, 0.0, WIDE, 420.0));
         let label = |s: &str, x: f64, y: f64, w: f64, bold: bool| {
             let l = NSTextField::labelWithString(&ns(s), mtm);
             l.setFont(Some(&*if bold { NSFont::boldSystemFontOfSize(12.0) } else { NSFont::systemFontOfSize(13.0) }));
@@ -116,10 +116,10 @@ impl App {
             v.addSubview(&l);
             l
         };
-        label("Shortcuts", 0.0, 336.0, 200.0, true);
+        label("Shortcuts", 0.0, 400.0, 200.0, true);
         let mut keys = vec![];
         for (n, j) in JOBS.iter().enumerate() {
-            let y = 304.0 - 32.0 * n as f64;
+            let y = 368.0 - 32.0 * n as f64;
             label(j.0, 0.0, y + 4.0, 220.0, false);
             let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(""), Some(self), Some(sel!(recordKey:)), mtm) };
             b.setTag(n as isize);

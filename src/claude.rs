@@ -224,8 +224,11 @@ impl Claude {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    pub fn send(&mut self, text: &str) -> std::io::Result<()> {
-        let m = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]}});
+    /// `pics`: kind and base64 data.
+    pub fn send(&mut self, text: &str, pics: &[(String, String)]) -> std::io::Result<()> {
+        let mut parts = vec![json!({"type":"text","text":text})];
+        parts.extend(pics.iter().map(|(kind, data)| json!({"type":"image","source":{"type":"base64","media_type":kind,"data":data}})));
+        let m = json!({"type":"user","message":{"role":"user","content":parts}});
         write(&self.pipe, &m)
     }
 
