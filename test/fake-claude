@@ -1,0 +1,55 @@
+#!/usr/bin/python3
+# Stand-in for the claude command, used only by the self-test.
+import sys, json, time, base64, os
+def out(o): print(json.dumps(o), flush=True)
+def ev(e): out({"type":"stream_event","event":e})
+sid = sys.argv[sys.argv.index("--resume")+1] if "--resume" in sys.argv else "new"
+n = left = 0
+steps = []  # "use a b {} && use c d {}" does one after the other
+def use(s):
+    _, server, tool, args = s.split(" ", 3)
+    out({"type":"control_request","request_id":f"u{n}-{len(steps)}","request":{"subtype":"mcp_message","server_name":server,"message":{"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":tool,"arguments":json.loads(args)}}}})
+def words(t):
+    ev({"type":"content_block_delta","delta":{"type":"text_delta","text":t}})
+    out({"type":"result","is_error":False,"result":t})
+def screen(i): return {"type":"control_request","request_id":i,"request":{"subtype":"can_use_tool","tool_name":"mcp__mac__wait","input":{"seconds":0}}}
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_response":
+        if m["response"]["request_id"].startswith("init"): continue
+        if "mcp_response" in m["response"]["response"]:
+            r = m["response"]["response"]["mcp_response"]["result"]
+            if r["content"][0]["type"] == "image": open(os.environ["TMPDIR"] + f"/updraft-look-{os.getpid()}.jpg", "wb").write(base64.b64decode(r["content"][0]["data"]))
+            if steps: use(steps.pop(0)); continue
+            words(("tool failed: " if r.get("isError") else "tool said: ") + (r["content"][0].get("text") or r["content"][0]["type"])); continue
+        b = m["response"]["response"]["behavior"]
+        if left and b == "allow":
+            left -= 1; out(screen(f"again{n}")); continue
+        ev({"type":"content_block_delta","delta":{"type":"text_delta","text":f"got {b}"}})
+        out({"type":"result","is_error":False,"result":""}); continue
+    if m["type"] != "user": continue
+    q = m["message"]["content"][0]["text"]; n += 1
+    out({"type":"system","subtype":"init","session_id":"sess-1"})
+    whole = q
+    if q.startswith("<"): q = q.split("\n\n")[-1]
+    if q.startswith("From "): q = q.split("\n", 1)[1]
+    aloud = "\n\n(This is a spoken conversation" in q; q = q.split("\n\n(This is a spoken")[0]
+    if q == "repeat": words(whole); continue
+    if q == "prompt": words(sys.argv[sys.argv.index("--system-prompt")+1]); continue
+    if q == "nap": time.sleep(2.5); words("rested"); continue
+    if q.startswith("use "):
+        steps = q.split(" && "); use(steps.pop(0)); continue
+    if q == "signedout":
+        out({"type":"result","is_error":True,"result":"Not logged in · Please run /login"}); continue
+    if q == "screen":
+        left = 1; out(screen(f"s{n}")); continue
+    left = 0
+    if q == "control":
+        ev({"type":"content_block_delta","delta":{"type":"text_delta","text":"I'll check how much space is left."}})
+        out({"type":"control_request","request_id":f"q{n}","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"df -h ~","description":"disk"}}}); continue
+    t = f"**Hi!** You said `{q}` (message {n}, session {sid}{', aloud' if aloud else ''}).\n\n- First point\n- Second point\n\n```\nlet x = 1;\n```\nThat's it."
+    ev({"type":"content_block_start","content_block":{"type":"text"}})
+    for i in range(0, len(t), 9):
+        ev({"type":"content_block_delta","delta":{"type":"text_delta","text":t[i:i+9]}})
+        time.sleep(0.5 if q == "slow" else 0.02)
+    out({"type":"result","is_error":False,"result":t})

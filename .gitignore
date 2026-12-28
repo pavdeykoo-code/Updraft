@@ -1,0 +1,4 @@
+target/
+Updraft.app/
+__pycache__/
+.DS_Store

@@ -1,0 +1,4 @@
+#!/bin/zsh
+# The real claude command, pointed at test/fake-api.py. Nothing leaves this Mac.
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8931 ANTHROPIC_API_KEY=test-only CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+exec ~/.local/bin/claude "$@"
