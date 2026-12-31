@@ -1,13 +1,14 @@
 #!/bin/zsh
-# Self-test with the stand-in claude. Usage: test/run.sh <screenshot folder> | team:<folder> | keys: | live:<question|question>
+# Self-test with the stand-in claude. Usage: test/run.sh <screenshot folder> | team:<folder> | sky:<folder> | keys: | live:<question|question>
 # They stay out of the way: windows go under yours, and the keyboard stays with you. Each uses its own copy of the app, so
-# the box and team tests can run side by side. Only keys: takes the real keyboard, for two seconds, once nobody has touched
+# the box, team and sky tests can run side by side. Only keys: takes the real keyboard, for two seconds, once nobody has touched
 # the Mac for a while (and UPDRAFT_MENUS=1 opens real menus). live: asks the real Claude; live:aloud:<question> also talks, muted.
 cd "${0:a:h}/.."
 idle() { ioreg -c IOHIDSystem -d 4 | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1; }
 N=updraft-box
 case "$1" in
   team:*|live:*) N=updraft-team;;
+  sky:*) N=updraft-sky;;
   keys:*) for i in {1..${UPDRAFT_PATIENCE:-45}}; do [ $(idle) -gt 45000000000 ] && break; sleep 1; done
     [ $(idle) -gt 45000000000 ] || { echo "SKIPPED: someone is using the Mac"; exit; };;
 esac

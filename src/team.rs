@@ -58,7 +58,7 @@ pub fn tools(task: bool, depth: u8) -> Value {
         v.push(t("start", "Give agents work to do in the background. Answers at once; the user is told as each one finishes.", json!({"jobs":jobs("Everything the agent needs to know, and what to hand in.")}), &["jobs"]));
         v.push(t("check", "See how background work is going, and read what finished tasks handed in. task picks one by number.", json!({"task":n}), &[]));
         v.push(t("stop", "Stop a background task.", json!({"task":n}), &["task"]));
-        v.push(t("make_agent", "Make a new agent for the user. job says, in a few sentences, what it does and how it should work. smart uses the slower, stronger model.", json!({"name":s,"job":s,"smart":b}), &["name","job"]));
+        v.push(t("make_agent", "Make a new agent for the user. job says, in a few sentences, what it does and how it should work. smart uses a stronger model that costs far more; only if the user asks for it.", json!({"name":s,"job":s,"smart":b}), &["name","job"]));
     }
     if !skills::ready().is_empty() { v.push(t("skill", "Open one of the user's skills: how to do a certain kind of job.", json!({"name":s}), &["name"])) }
     let on: Vec<&str> = Place::ALL.into_iter().filter(|p| p.on()).map(Place::name).collect();

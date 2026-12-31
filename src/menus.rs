@@ -1,7 +1,7 @@
 //! The menus under the agent's name, the task list, and the small windows for making agents and connections.
 use crate::connect::{self, Place};
 use crate::team::State;
-use crate::{agents, skills, App, SMALL, W};
+use crate::{agents, skills, App, INPUT, SMALL, W};
 use objc2::rc::Retained;
 use objc2::{sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::*;
@@ -309,8 +309,9 @@ impl App {
         l.setFrame(crate::rect(0.0, 11.0, 50.0, 16.0));
         v.addSubview(&l);
         let b = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), crate::rect(46.0, 6.0, 220.0, 26.0), false);
-        for x in ["Same as Updraft", "Fast", "Smart, slower"] { b.addItemWithTitle(&ns(x)) }
-        b.selectItemAtIndex(match brain { "sonnet" => 1, "opus" => 2, _ => 0 });
+        b.addItemWithTitle(ns_string!("Same as Updraft"));
+        for x in crate::BRAINS { b.addItemWithTitle(&ns(x.0)) }
+        b.selectItemAtIndex(crate::BRAINS.iter().position(|x| x.1 == brain).map_or(0, |n| n as isize + 1));
         v.addSubview(&b);
         a.setAccessoryView(Some(&v));
         a.layout();
@@ -325,7 +326,7 @@ impl App {
             if self.run(&a) != NSAlertFirstButtonReturn { return }
             name = n.stringValue().to_string();
             job = t.string().to_string();
-            brain = ["", "sonnet", "opus"][b.indexOfSelectedItem().clamp(0, 2) as usize].into();
+            brain = usize::try_from(b.indexOfSelectedItem() - 1).ok().and_then(|n| crate::BRAINS.get(n)).map_or("", |x| x.1).into();
             let r = match id { Some(id) => agents::change(id, &name, &job, &brain), None => agents::make(&name, &job, icon, &brain) };
             match r {
                 Ok(a) => { self.renew(); return self.open_agent(&a.id) }
@@ -431,7 +432,7 @@ impl App {
     pub fn on_name(&self, p: NSPoint) -> bool {
         let ui = self.ui();
         let top = ui.content.bounds().size.height;
-        p.y > top - SMALL + 52.0 && p.x > 12.0 && p.x < ui.chev.frame().origin.x + 20.0
+        p.y > top - SMALL && p.y < top - INPUT && p.x > 12.0 && p.x < ui.chev.frame().origin.x + 20.0
     }
 }
 

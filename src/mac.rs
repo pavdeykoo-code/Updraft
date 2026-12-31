@@ -1,5 +1,6 @@
 //! The Mac tools Claude can ask for: look at the screen, click, type, press keys, open apps.
 //! Nothing here decides whether an action is allowed; the box asks the user first.
+use crate::sky;
 use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -20,6 +21,9 @@ static TYPED: Mutex<Option<Instant>> = Mutex::new(None);
 pub static DRAFT: AtomicBool = AtomicBool::new(false);
 /// How many actions are waiting for the user to finish typing.
 pub static HELD: AtomicUsize = AtomicUsize::new(0);
+/// It is the mouse they have, not the keyboard.
+pub static MOUSED: AtomicBool = AtomicBool::new(false);
+const STILL: f64 = 0.6; // this long without moving means the mouse is free
 const REST: f64 = 2.0; // this long without a key means done typing
 const THINK: f64 = 15.0; // the same with a half-written message
 
@@ -37,6 +41,44 @@ pub fn hold(stop: &AtomicBool) -> bool {
     HELD.fetch_sub(1, Relaxed);
     true
 }
+/// When the user last clicked somewhere.
+static CLICKED: Mutex<Option<Instant>> = Mutex::new(None);
+pub fn clicked() { *CLICKED.lock().unwrap() = Some(Instant::now()) }
+fn mouse_at() -> (f64, f64) { unsafe { let e = CGEventCreate(std::ptr::null_mut()); if e.is_null() { return (0.0, 0.0) } let p = CGEventGetLocation(e); CFRelease(e); (p.x, p.y) } }
+const TAKEN: &str = "The user took the mouse and clicked somewhere, so this wasn't done yet. The screen may have changed: take a new screenshot, then carry on.";
+
+/// Moves Updraft's own pointer to a spot, and waits as long as the user is moving the mouse.
+fn approach(p: (f64, f64), stop: &AtomicBool) -> Result<(), String> {
+    let secs = sky::pace().1;
+    let (began, mut from) = (Instant::now(), mouse_at());
+    let (mut go, mut held) = (Instant::now(), None::<Instant>);
+    sky::tell(sky::Cmd::Go { x: p.0, y: p.1, secs });
+    let r = loop {
+        pause(8);
+        if stop.load(Relaxed) { break Err("Stopped.".into()) }
+        let now = mouse_at();
+        if (now.0 - from.0).hypot(now.1 - from.1) > 3.0 {
+            from = now;
+            if held.replace(Instant::now()).is_none() { MOUSED.store(true, Relaxed); HELD.fetch_add(1, Relaxed); }
+        }
+        match held {
+            Some(t) if t.elapsed().as_secs_f64() > STILL => {
+                held = None;
+                MOUSED.store(false, Relaxed);
+                HELD.fetch_sub(1, Relaxed);
+                if CLICKED.lock().unwrap().is_some_and(|c| c > began) { break Err(TAKEN.into()) }
+                go = Instant::now();
+                sky::tell(sky::Cmd::Go { x: p.0, y: p.1, secs });
+            }
+            Some(_) => {}
+            None if go.elapsed().as_secs_f64() >= secs.max(0.03) => break Ok(()),
+            None => {}
+        }
+    };
+    if held.is_some() { MOUSED.store(false, Relaxed); HELD.fetch_sub(1, Relaxed); }
+    r
+}
+
 /// Typing stopped halfway because the user began to.
 fn cut_off(n: Option<usize>) -> String {
     let how = n.map_or("part of the text was typed".into(), |n| format!("only the first {n} characters were typed"));
@@ -77,6 +119,8 @@ extern "C" {
     fn CFRelease(r: Ref);
 }
 
+/// These only draw on the screen, so they never need asking about.
+pub const FREE: [&str; 2] = ["show", "caption_look"];
 const CLICK_STATE: u32 = 1;
 const USER_DATA: u32 = 42;
 
@@ -86,7 +130,15 @@ pub fn tools() -> Value {
     let t = |name: &str, d: &str, props: Value, req: &[&str]| {
         json!({"name":name,"description":d,"inputSchema":{"type":"object","properties":props,"required":req}})
     };
+    let mark = json!({"type":"object","required":["shape","x","y"],"properties":{"shape":{"type":"string","enum":["circle","box","arrow","pointer","underline","note"]},"x":n,"y":n,"x2":n,"y2":n,"text":s,"color":s}});
+    let step = json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["click","drag","scroll","type_text","press_key","open_app","wait"]},
+        "x":n,"y":n,"x2":n,"y2":n,"button":{"type":"string","enum":["left","right"]},"count":{"type":"integer"},"lines":{"type":"integer"},"text":s,"keys":s,"name":s,"seconds":n}});
     json!([
+        t("do", "The fast way to use the Mac: does several steps in a row, then gives back a picture of the screen. Each step takes the same things as the tool with its name. Put in every step you are already sure of; stop where you need to see what happened. doing: two to four words for the user, such as Writing the email.",
+          json!({"steps":{"type":"array","minItems":1,"maxItems":30,"items":step},"doing":s}), &["steps"]),
+        t("show", "Draws on top of the user's screen to show them something: circle or pointer at x,y; box, arrow and underline from x,y to x2,y2 (an arrow points at x2,y2); note is only text. text is a short label. Positions as in the screenshot. clear removes what was drawn before. It goes by itself after a while.",
+          json!({"marks":{"type":"array","maxItems":12,"items":mark},"clear":{"type":"boolean"}}), &[]),
+        t("caption_look", "Changes how your answers look on the screen. Colours are names such as green, or #rrggbb.", json!({"background":s,"text":s}), &[]),
         t("screenshot", "Take a picture of the main screen. Positions for the other tools are pixels in this picture, from its top left.", json!({}), &[]),
         t("click", "Click at a position. button is left or right. count 2 is a double-click.",
           json!({"x":n,"y":n,"button":{"type":"string","enum":["left","right"]},"count":{"type":"integer","minimum":1,"maximum":3}}), &["x","y"]),
@@ -202,7 +254,7 @@ fn fresh(name: &str, a: &Value, stop: &AtomicBool) -> Option<Result<Value, Strin
     let mut c = Command::new(std::env::current_exe().ok()?).arg("--act")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let (spot, began) = (*BOX.lock().unwrap(), Instant::now());
-    let sent = c.stdin.take().is_some_and(|mut i| write!(i, "{}", json!({"name":name,"arguments":a,"box":spot})).is_ok());
+    let sent = c.stdin.take().is_some_and(|mut i| write!(i, "{}", json!({"name":name,"arguments":a,"box":spot,"pace":sky::PACE.load(Relaxed)})).is_ok());
     while sent && matches!(c.try_wait(), Ok(None)) {
         // Only typing takes long enough to stop halfway; a drag must let go of the mouse button.
         let cut = typed_since(began);
@@ -226,6 +278,7 @@ pub fn act_once() {
     let _ = std::io::stdin().read_to_string(&mut s);
     let v: Value = serde_json::from_str(&s).unwrap_or_default();
     *BOX.lock().unwrap() = serde_json::from_value(v["box"].clone()).ok();
+    if let Some(p) = v["pace"].as_u64() { sky::PACE.store(p as usize, Relaxed) }
     let name = v["name"].as_str().unwrap_or("");
     let allowed = unsafe { if name == "see" { CGPreflightScreenCaptureAccess() } else { CGPreflightPostEventAccess() || AXIsProcessTrusted() } };
     let r = if !allowed || name == "see" { Ok(Value::Null) } else { press(name, &v["arguments"], &AtomicBool::new(false)) };
@@ -254,11 +307,69 @@ pub fn clicktest(spot: &str) {
     mouse(5, (was.x, was.y), 0, 0);
 }
 
+/// The main screen as JPEG, without starting another program: about four times as fast. None: macOS doesn't offer it.
+fn quick_picture() -> Option<Vec<u8>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+    use objc2_foundation::{NSDictionary, NSNumber};
+    extern "C" {
+        fn dlsym(h: Ref, n: *const std::ffi::c_char) -> Ref;
+        fn CGColorSpaceCreateDeviceRGB() -> Ref;
+        fn CGBitmapContextCreate(data: Ref, w: usize, h: usize, bits: usize, row: usize, space: Ref, info: u32) -> Ref;
+        fn CGContextDrawImage(c: Ref, r: Rc, i: Ref);
+        fn CGBitmapContextCreateImage(c: Ref) -> Ref;
+        fn CGImageGetWidth(i: Ref) -> usize;
+        fn CGImageGetHeight(i: Ref) -> usize;
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let f = dlsym(-2isize as Ref, c"CGWindowListCreateImage".as_ptr());
+        if f.is_null() { return None }
+        let f: extern "C" fn(Rc, u32, u32, u32) -> Ref = std::mem::transmute(f);
+        let b = screen();
+        let i = f(b, 1, 0, 0);
+        if i.is_null() { return None }
+        let w = shot_width(b.w) as usize;
+        let h = (w as f64 * CGImageGetHeight(i) as f64 / CGImageGetWidth(i).max(1) as f64).round() as usize;
+        let space = CGColorSpaceCreateDeviceRGB();
+        let c = CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, space, 5);
+        CFRelease(space);
+        if c.is_null() { CFRelease(i); return None }
+        CGContextDrawImage(c, Rc { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, i);
+        CFRelease(i);
+        let small = CGBitmapContextCreateImage(c);
+        CFRelease(c);
+        if small.is_null() { return None }
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &*(small as *const objc2_core_graphics::CGImage));
+        let q = NSNumber::new_f64(0.7);
+        let d = rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &NSDictionary::from_slices(&[NSImageCompressionFactor], &[&**q as &objc2::runtime::AnyObject]));
+        CFRelease(small);
+        d.map(|d| d.to_vec()).filter(|d| !d.is_empty())
+    })
+}
+
+/// Several steps in a row, and a look at the result.
+fn act_all(a: &Value, stop: &AtomicBool) -> Result<Value, String> {
+    let steps = a["steps"].as_array().filter(|s| !s.is_empty()).ok_or("steps is missing")?;
+    for (n, s) in steps.iter().enumerate() {
+        let name = s["action"].as_str().unwrap_or("");
+        if !["click", "drag", "scroll", "type_text", "press_key", "open_app", "wait"].contains(&name) { return Err(format!("Step {}: there is no action called {name}. {n} steps were done.", n + 1)) }
+        if stop.load(Relaxed) { return Err("Stopped.".into()) }
+        act(name, s, stop).map_err(|e| format!("Step {} ({name}): {e} The {n} steps before it were done.", n + 1))?;
+        // An app needs a moment to come up before it can be typed into.
+        if name == "open_app" && n + 1 < steps.len() { pause(500) }
+    }
+    if !matches!(steps.last().and_then(|s| s["action"].as_str()), Some("wait")) { pause(200) }
+    let mut out = vec![json!({"type":"text","text":format!("Did all {} steps. This is the screen now.", steps.len())})];
+    match screenshot() { Ok(p) => out.extend(p.as_array().cloned().unwrap_or_default()), Err(e) => out.push(json!({"type":"text","text":e})) }
+    Ok(out.into())
+}
+
 fn screenshot() -> Result<Value, String> {
     if !unsafe { CGPreflightScreenCaptureAccess() } && fresh("see", &Value::Null, &AtomicBool::new(false)).is_none() {
         unsafe { CGRequestScreenCaptureAccess() };
         return Err("Updraft isn't allowed to see the screen yet. Ask the user to turn on Updraft in System Settings > Privacy & Security > Screen & System Audio Recording, then try again. It works as soon as the switch is on, without reopening Updraft.".into());
     }
+    if let Some(d) = unsafe { CGPreflightScreenCaptureAccess() }.then(quick_picture).flatten() { return Ok(json!([{"type":"image","data":base64(&d),"mimeType":"image/jpeg"}])) }
     let f = std::env::temp_dir().join(format!("updraft-{}.jpg", std::process::id()));
     let b = screen();
     let ok = Command::new("/usr/sbin/screencapture").args(["-x", "-m", "-t", "jpg"]).arg(&f).status().is_ok_and(|s| s.success())
@@ -320,6 +431,19 @@ fn act(name: &str, a: &Value, stop: &AtomicBool) -> Result<Value, String> {
     let done = |s: &str| Ok(json!([{"type":"text","text":s}]));
     match name {
         "screenshot" => return screenshot(),
+        "do" => return act_all(a, stop),
+        "show" => {
+            let m = sky::marks(a)?;
+            let clear = a["clear"] == true;
+            if m.is_empty() && !clear { return Err("marks is missing".into()) }
+            sky::tell(sky::Cmd::Show(m, clear));
+            return done("It's on the screen.");
+        }
+        "caption_look" => {
+            let pick = |k: &str| -> Result<Option<String>, String> { match a[k].as_str() { Some(c) if sky::color(c).is_none() => Err(format!("I don't know the colour {c}. Use a common name or #rrggbb.")), c => Ok(c.map(String::from)) } };
+            sky::tell(sky::Cmd::Look(pick("background")?, pick("text")?));
+            return done("Changed. It shows with your next answer.");
+        }
         "wait" => {
             let end = std::time::Instant::now() + Duration::from_secs_f64(a["seconds"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0));
             while std::time::Instant::now() < end && !stop.load(Relaxed) { pause(50) }
@@ -336,6 +460,14 @@ fn act(name: &str, a: &Value, stop: &AtomicBool) -> Result<Value, String> {
     }
     // The user may have moved on while this waited, so what it was aimed at may be gone.
     if hold(stop) { return Err(if stop.load(Relaxed) { "Stopped." } else { "The user was typing, so this wasn't done yet. The screen may have changed: take a new screenshot, then carry on." }.into()) }
+    if ["click", "drag", "scroll"].contains(&name) {
+        if let Some(p) = target(a, "x", "y") {
+            approach(p, stop)?;
+            if covered(p) { pause(250) } // the glowing shape is moving out of the way
+            if name != "scroll" { sky::tell(sky::Cmd::Press) }
+            if let Some(q) = target(a, "x2", "y2").filter(|_| name == "drag") { sky::tell(sky::Cmd::Go { x: q.0, y: q.1, secs: 0.25 }) }
+        }
+    }
     if unsafe { CGPreflightPostEventAccess() } { return press(name, a, stop) }
     fresh(name, a, stop).unwrap_or_else(|| {
         unsafe { CGRequestPostEventAccess() };
@@ -401,7 +533,7 @@ fn press(name: &str, a: &Value, stop: &AtomicBool) -> Result<Value, String> {
                             CGEventKeyboardSetUnicodeString(e, u.len(), u.as_ptr());
                             post(e);
                         }
-                        pause(1);
+                        if down { pause(1) } else { pause(sky::pace().3) }
                     },
                 }
             }
@@ -413,7 +545,7 @@ fn press(name: &str, a: &Value, stop: &AtomicBool) -> Result<Value, String> {
         }
         _ => return Err(format!("There is no tool called {name}.")),
     }
-    pause(60);
+    pause(sky::pace().2);
     Ok(json!([{"type":"text","text":"Done."}]))
 }
 
@@ -478,6 +610,15 @@ mod tests {
         assert!(typing()); // still thinking about the message
         assert!(hold(&AtomicBool::new(true))); // Stop gets through
         DRAFT.store(false, Relaxed);
+    }
+    #[test]
+    fn several_steps() {
+        let go = AtomicBool::new(false);
+        let r = |s: Value| act_all(&json!({"steps":s}), &go);
+        assert!(r(json!([])).is_err());
+        assert!(r(json!([{"action":"wait","seconds":0},{"action":"do"}])).unwrap_err().starts_with("Step 2: there is no action called do. 1 steps"));
+        assert!(act_all(&json!({"steps":[{"action":"wait"}]}), &AtomicBool::new(true)).is_err());
+        assert!(act("caption_look", &json!({"background":"nonsense"}), &go).is_err() && act("show", &json!({}), &go).is_err());
     }
     #[test]
     fn stopped_tools_do_nothing() {

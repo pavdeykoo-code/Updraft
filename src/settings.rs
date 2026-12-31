@@ -1,6 +1,6 @@
 //! The settings window: shortcuts, and everything else that can be switched.
 use crate::hotkey::{self, Key, JOBS};
-use crate::{login, App, Convo, BRAINS};
+use crate::{login, sky, App, Convo, BRAINS};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{sel, DefinedClass, MainThreadOnly};
@@ -8,16 +8,18 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 const WIDE: f64 = 400.0;
+const UP: f64 = 160.0; // room for what is under the brain
 pub const NAMING: isize = 0;
 pub const LOGIN: isize = 1;
 pub const SHRINK: isize = 2;
 pub const ATTITUDE: isize = 3;
+pub const AIRY: isize = 4;
 
 fn ns(s: &str) -> Retained<NSString> { NSString::from_str(s) }
 fn pref(n: usize) -> Retained<NSString> { ns(&format!("hot{n}")) }
 
 /// The parts of the open window that change while it is open.
-pub struct Open { pub keys: Vec<Retained<NSButton>>, pub note: Retained<NSTextField> }
+pub struct Open { pub keys: Vec<Retained<NSButton>>, pub note: Retained<NSTextField>, pub wishes: Retained<NSTextView> }
 
 pub fn key(n: usize) -> Option<Key> {
     let d = NSUserDefaults::standardUserDefaults();
@@ -102,13 +104,14 @@ impl App {
             LOGIN => { if let Err(e) = login::set(on) { self.note(&e) } self.show_login() }
             SHRINK => { i.stay.set(!on); d.setBool_forKey(!on, ns_string!("stayOpen")) }
             ATTITUDE => { i.attitude.set(on); d.setBool_forKey(on, ns_string!("attitude")) }
+            AIRY => { i.airy.set(on); d.setBool_forKey(!on, ns_string!("inChat")); if !on { self.uncaption() } self.place() }
             _ => {}
         }
     }
 
     pub fn settings_view(&self) -> Retained<NSView> {
         let (i, mtm) = (self.ivars(), self.mtm());
-        let v = NSView::initWithFrame(NSView::alloc(mtm), crate::rect(0.0, 0.0, WIDE, 420.0));
+        let v = NSView::initWithFrame(NSView::alloc(mtm), crate::rect(0.0, 0.0, WIDE, 420.0 + UP));
         let label = |s: &str, x: f64, y: f64, w: f64, bold: bool| {
             let l = NSTextField::labelWithString(&ns(s), mtm);
             l.setFont(Some(&*if bold { NSFont::boldSystemFontOfSize(12.0) } else { NSFont::systemFontOfSize(13.0) }));
@@ -116,10 +119,10 @@ impl App {
             v.addSubview(&l);
             l
         };
-        label("Shortcuts", 0.0, 400.0, 200.0, true);
+        label("Shortcuts", 0.0, 400.0 + UP, 200.0, true);
         let mut keys = vec![];
         for (n, j) in JOBS.iter().enumerate() {
-            let y = 368.0 - 32.0 * n as f64;
+            let y = 368.0 + UP - 32.0 * n as f64;
             label(j.0, 0.0, y + 4.0, 220.0, false);
             let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(""), Some(self), Some(sel!(recordKey:)), mtm) };
             b.setTag(n as isize);
@@ -128,29 +131,49 @@ impl App {
             v.addSubview(&b);
             keys.push(b);
         }
-        let note = label("", 0.0, 178.0, WIDE, false);
+        let note = label("", 0.0, 178.0 + UP, WIDE, false);
         note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         note.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        label("General", 0.0, 152.0, 200.0, true);
+        label("General", 0.0, 152.0 + UP, 200.0, true);
         let boxes = [("Listen for “Hey Updraft”", NAMING, i.naming.get()), ("Open when you log in", LOGIN, crate::test().is_none() && login::on()),
-            ("Shrink the box when you look away", SHRINK, !i.stay.get()), ("Bossy attitude when it talks", ATTITUDE, i.attitude.get())];
+            ("Shrink the box when you look away", SHRINK, !i.stay.get()), ("Bossy attitude when it talks", ATTITUDE, i.attitude.get()), ("Show answers on the screen, not in the chat", AIRY, i.airy.get())];
         for (n, (t, tag, on)) in boxes.into_iter().enumerate() {
             let b = unsafe { NSButton::checkboxWithTitle_target_action(&ns(t), Some(self), Some(sel!(setOption:)), mtm) };
             b.setTag(tag);
             b.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
-            b.setFrame(crate::rect(0.0, 126.0 - 24.0 * n as f64, WIDE, 20.0));
+            b.setFrame(crate::rect(0.0, 126.0 + UP - 24.0 * n as f64, WIDE, 20.0));
             v.addSubview(&b);
         }
-        label("Brain", 0.0, 14.0, 50.0, false);
-        let p = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), crate::rect(48.0, 9.0, 160.0, 26.0), false);
+        label("Brain", 0.0, UP - 8.0, 50.0, false);
+        let p = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), crate::rect(48.0, UP - 13.0, 160.0, 26.0), false);
         for b in BRAINS { p.addItemWithTitle(&ns(b.0)); }
         p.selectItemAtIndex(i.brain.get() as isize);
         unsafe { p.setTarget(Some(self)); p.setAction(Some(sel!(settingsBrain:))) };
         v.addSubview(&p);
         let voice = unsafe { NSButton::buttonWithTitle_target_action(&ns("Change the voice…"), Some(self), Some(sel!(studioOpen:)), mtm) };
-        voice.setFrame(crate::rect(228.0, 7.0, 172.0, 30.0));
+        voice.setFrame(crate::rect(228.0, UP - 15.0, 172.0, 30.0));
         v.addSubview(&voice);
-        *i.settings.borrow_mut() = Some(Open { keys, note });
+        let pick = |title: &str, x: f64, w: f64, names: &[&str], now: usize, a: objc2::runtime::Sel| {
+            label(title, x, UP - 42.0, 60.0, false);
+            let p = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), crate::rect(x + 48.0, UP - 47.0, w, 26.0), false);
+            for n in names { p.addItemWithTitle(&ns(n)); }
+            p.selectItemAtIndex(now as isize);
+            unsafe { p.setTarget(Some(self)); p.setAction(Some(a)) };
+            v.addSubview(&p);
+        };
+        pick("Speed", 0.0, 160.0, &sky::PACES.map(|p| p.0), sky::PACE.load(std::sync::atomic::Ordering::Relaxed), sel!(pickPace:));
+        pick("Colour", 228.0, 124.0, &sky::COLORS.map(|c| c.0), self.sky().color_now(), sel!(pickColor:));
+        label("How should it work for you?", 0.0, UP - 74.0, WIDE, true);
+        let scroll = NSTextView::scrollableTextView(mtm);
+        scroll.setFrame(crate::rect(0.0, 0.0, WIDE, UP - 80.0));
+        scroll.setBorderType(NSBorderType::BezelBorder);
+        let wishes = scroll.documentView().unwrap().downcast::<NSTextView>().ok().unwrap();
+        wishes.setRichText(false);
+        wishes.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        wishes.setString(&ns(&sky::wishes()));
+        wishes.setAccessibilityLabel(Some(&ns("Your own instructions")));
+        v.addSubview(&scroll);
+        *i.settings.borrow_mut() = Some(Open { keys, note, wishes });
         self.show_keys();
         v
     }
@@ -178,7 +201,8 @@ impl App {
         self.run(&a);
         if let Some(m) = m { unsafe { NSEvent::removeMonitor(&m) } }
         self.ivars().recording.set(None);
-        self.ivars().settings.borrow_mut().take();
+        let open = self.ivars().settings.borrow_mut().take();
+        if let Some(w) = open.map(|o| o.wishes.string().to_string()).filter(|w| w.trim() != sky::wishes()) { sky::set_wishes(&w); self.renew() }
         self.arm();
     }
 }

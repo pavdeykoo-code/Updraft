@@ -13,6 +13,7 @@ mod mac;
 mod markdown;
 mod menus;
 mod skills;
+mod sky;
 mod team;
 mod voice;
 
@@ -35,12 +36,12 @@ use std::time::Instant;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 const W: f64 = 660.0;
-const HEAD: f64 = 40.0;
-const INPUT: f64 = 52.0;
+const HEAD: f64 = 40.0; // the row of buttons, under the bar
+const INPUT: f64 = 52.0; // the bar
 const SMALL: f64 = HEAD + INPUT;
 const BIG: f64 = 470.0;
 const BAR: f64 = 44.0;
-const CORNER: f64 = 28.0;
+const CORNER: f64 = 26.0; // half of the bar, which makes it a pill
 const GLOW: f64 = 60.0; // room around the box for the glow to fade out
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
@@ -148,8 +149,8 @@ define_class!(
                         if let Some(a) = agents::all().get(n.parse::<usize>().unwrap() - 1) { app().open_agent(&a.id) }
                         return true.into();
                     }
-                    "d" if shift => { app().converse(); return true.into() }
-                    "d" => { app().talk(); return true.into() }
+                    "d" if shift => { app().talk(); return true.into() }
+                    "d" => { app().converse(); return true.into() }
                     "m" => { let a = app(); if a.slim() { a.unfold() } else { a.fold() } return true.into() }
                     "w" => { app().hide(); return true.into() }
                     _ => None,
@@ -190,6 +191,7 @@ struct Ui {
     login: Retained<NSMenuItem>,
     orb: Retained<NSButton>,
     orb_bars: Vec<Retained<CALayer>>,
+    orb_square: Retained<CALayer>, // it stops the work while there is some
     mark: Retained<NSImageView>,
     chev: Retained<NSImageView>,
     tasks: Retained<NSButton>,
@@ -238,9 +240,9 @@ const HINTS: [(&str, bool); 11] = [
     ("Drop a file here and ask about it", false),
     ("What's on my screen?", true),
     ("Open Roblox Studio for me", true),
-    ("Press ⌘D and just say it", false),
+    ("Press ⌘D and talk with me", false),
     ("Find that file from yesterday", true),
-    ("Press ⇧⌘D and talk with me", false),
+    ("Show me how to do something", true),
     ("Give me an idea for a video", false),
     ("Remember that I like short answers", false),
     ("Look something up for me", true),
@@ -254,7 +256,8 @@ const JOBS: [(&str, &str); 6] = [
 const HINT_EVERY: f64 = 4.0; // seconds
 const HOP: f64 = 18.0; // how far the words travel when they change
 
-const BRAINS: [(&str, &str); 2] = [("Fast", "sonnet"), ("Smart, slower", "opus")];
+/// The first one is what everybody starts with: it uses the least of the plan.
+const BRAINS: [(&str, &str); 3] = [("Light (Haiku 5.5)", "claude-haiku-5-5"), ("Medium (Sonnet)", "sonnet"), ("Smart (Opus)", "opus")];
 
 /// Said on its own, this ends a spoken conversation.
 fn farewell(s: &str) -> bool {
@@ -285,11 +288,13 @@ struct Chat {
     pics: Vec<(String, String)>, // pictures for the next message
     sent_pics: Vec<(String, String)>, // and with the last one, in case it has to go again
     later: Vec<String>, // finished background work to show once this reply is done
+    hands: bool, // it is doing things for this message, not only answering
+    steer: Option<String>, // said while it worked: goes as soon as it lets go of what it was doing
 }
 
 impl Chat {
     fn new(id: u64, agent: &str) -> Chat {
-        Chat { id, agent: agent.into(), task: None, pending: VecDeque::new(), proc_: None, gen: 0, session: None, sent: String::new(), turns: vec![], busy: false, ok_all: false, doing: String::new(), news: vec![], later: vec![], pics: vec![], sent_pics: vec![] }
+        Chat { id, agent: agent.into(), task: None, pending: VecDeque::new(), proc_: None, gen: 0, session: None, sent: String::new(), turns: vec![], busy: false, ok_all: false, doing: String::new(), news: vec![], later: vec![], pics: vec![], sent_pics: vec![], hands: false, steer: None }
     }
     fn depth(&self) -> u8 { self.task.as_ref().map_or(0, |t| t.depth) }
     /// Working, or waiting for its turn to.
@@ -302,6 +307,10 @@ impl Chat {
 
 struct Ivars {
     ui: OnceCell<Ui>,
+    sky: OnceCell<sky::Sky>,
+    airy: Cell<bool>, // answers show on the screen instead of in the chat
+    over: Cell<bool>, // the mouse is on the box
+    last_esc: Cell<Option<Instant>>,
     chats: RefCell<Vec<Chat>>,
     open: Cell<u64>, // the chat in the box
     count: Cell<u64>,
@@ -446,7 +455,13 @@ define_class!(
         #[unsafe(method(talk:))]
         fn talk_action(&self, _s: Option<&AnyObject>) { if self.ivars().convo.get() == Convo::Off { self.talk() } else { self.mute(!self.ivars().muted.get()) } }
         #[unsafe(method(converse:))]
-        fn converse_action(&self, _s: Option<&AnyObject>) { self.converse() }
+        fn converse_action(&self, _s: Option<&AnyObject>) { if self.busy() && self.ivars().convo.get() == Convo::Off { self.stop() } else { self.converse() } }
+        #[unsafe(method(skyDue))]
+        fn sky_timer(&self) { self.sky_due() }
+        #[unsafe(method(pickPace:))]
+        fn pace_action(&self, s: &NSPopUpButton) { self.set_pace(s.indexOfSelectedItem().max(0) as usize) }
+        #[unsafe(method(pickColor:))]
+        fn color_action(&self, s: &NSPopUpButton) { self.set_shape(s.indexOfSelectedItem().max(0) as usize) }
         #[unsafe(method(toggleLogin:))]
         fn login_action(&self, _s: Option<&AnyObject>) {
             if let Err(e) = login::set(!login::on()) { self.status(&e) }
@@ -636,7 +651,7 @@ impl App {
         b.setBordered(false);
         b.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        b.setFrame(rect(x, SMALL - 33.0, w, 20.0));
+        b.setFrame(rect(x, 11.0, w, 20.0));
         b.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         b
     }
@@ -731,16 +746,16 @@ impl App {
 
         let mark = NSImageView::imageViewWithImage(&logo::image(20.0), mtm);
         mark.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.95)));
-        mark.setFrame(rect(20.0, SMALL - 30.0, 20.0, 14.0));
+        mark.setFrame(rect(20.0, 14.0, 20.0, 14.0));
         mark.setAutoresizingMask(pin_top);
         bg.addSubview(&mark);
         let status = NSTextField::labelWithString(ns_string!("Updraft"), mtm);
         status.setFont(Some(&*unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) }));
         status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.8)));
-        status.setFrame(rect(46.0, SMALL - 32.0, 240.0, 18.0));
+        status.setFrame(rect(46.0, 12.0, 240.0, 18.0));
         status.setAutoresizingMask(pin_top);
         bg.addSubview(&status);
-        let chev = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(100.0, SMALL - 28.0, 10.0, 10.0));
+        let chev = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(100.0, 16.0, 10.0, 10.0));
         chev.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(ns_string!("chevron.down"), Some(ns_string!("Agents"))).as_deref());
         chev.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         chev.setAutoresizingMask(pin_top);
@@ -790,10 +805,10 @@ impl App {
             NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect, Some(self), None) };
         bg.addTrackingArea(&near);
         let mic = self.button("", sel!(talk:), W - 92.0, 32.0);
-        mic.setFrame(rect(W - 92.0, SMALL - HEAD - 39.0, 32.0, 32.0));
-        icon(&mic, "mic.fill", "Voice typing (⌘D)");
+        mic.setFrame(rect(W - 86.0, SMALL - 42.0, 32.0, 32.0));
+        icon(&mic, "mic.fill", "Voice typing (⇧⌘D)");
         bg.addSubview(&mic);
-        let wave = NSView::initWithFrame(NSView::alloc(mtm), rect(W - 134.0, SMALL - HEAD - 37.0, 38.0, 28.0));
+        let wave = NSView::initWithFrame(NSView::alloc(mtm), rect(W - 128.0, SMALL - 40.0, 38.0, 28.0));
         wave.setWantsLayer(true);
         wave.setAutoresizingMask(pin_top);
         wave.setHidden(true);
@@ -809,8 +824,8 @@ impl App {
 
         // The talk button: a white disc with sound bars that move with whoever is speaking.
         let orb = self.button("", sel!(converse:), W - 54.0, 36.0);
-        orb.setFrame(rect(W - 54.0, SMALL - HEAD - 41.0, 36.0, 36.0));
-        orb.setToolTip(Some(ns_string!("Talk with Updraft (⇧⌘D)")));
+        orb.setFrame(rect(W - 45.0, SMALL - 44.0, 36.0, 36.0));
+        orb.setToolTip(Some(ns_string!("Talk with Updraft (⌘D)")));
         orb.setAccessibilityLabel(Some(ns_string!("Talk with Updraft")));
         orb.setWantsLayer(true);
         let ol = orb.layer().unwrap();
@@ -832,6 +847,12 @@ impl App {
             ol.addSublayer(&l);
             l
         }).collect();
+        let orb_square = CALayer::new();
+        orb_square.setBackgroundColor(Some(&col(0.05, 0.05, 0.05, 1.0)));
+        orb_square.setCornerRadius(2.5);
+        orb_square.setFrame(rect(12.0, 12.0, 12.0, 12.0));
+        orb_square.setHidden(true);
+        ol.addSublayer(&orb_square);
         bg.addSubview(&orb);
 
         let bar = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, W, BAR));
@@ -862,7 +883,7 @@ impl App {
         input.setDrawsBackground(false);
         input.setFocusRingType(NSFocusRingType::None);
         input.setUsesSingleLineMode(true);
-        input.setFrame(rect(18.0, SMALL - HEAD - 37.0, W - 158.0, 28.0));
+        input.setFrame(rect(20.0, SMALL - 41.0, W - 156.0, 28.0));
         input.setAutoresizingMask(pin_top);
         if let Some(c) = input.cell() {
             c.setScrollable(true);
@@ -949,16 +970,20 @@ impl App {
 
         let _ = self.ivars().ui.set(Ui {
             panel, input, status, scroll, text, copy, new, stop, signin, control, mic, bar, question, allow_all,
-            content: bg, mode, wave, bars, rim, rim_colors, brains, voices, naming, login, orb, orb_bars, mark, chev, tasks, fold, hint, gone, agent_menu, skill_menu, link_menu, glow, glow_layer, chip, _item: item,
+            content: bg, mode, wave, bars, rim, rim_colors, brains, voices, naming, login, orb, orb_bars, orb_square, mark, chev, tasks, fold, hint, gone, agent_menu, skill_menu, link_menu, glow, glow_layer, chip, _item: item,
         });
 
+        let _ = self.ivars().sky.set(sky::Sky::new(mtm));
+        self.sky_load();
+
         let d = NSUserDefaults::standardUserDefaults();
-        if d.objectForKey(ns_string!("x")).is_some() {
-            self.ivars().top_left.set(Some((d.doubleForKey(ns_string!("x")), d.doubleForKey(ns_string!("top")))));
+        // Its place before 7.0, "x" and "top", is left alone: it now starts at the top of the screen.
+        if d.objectForKey(ns_string!("skyX")).is_some() {
+            self.ivars().top_left.set(Some((d.doubleForKey(ns_string!("skyX")), d.doubleForKey(ns_string!("skyTop")))));
         }
         self.ivars().control.set(!d.boolForKey(ns_string!("chatOnly")));
         self.ivars().just_do.set(d.boolForKey(ns_string!("justDo")));
-        self.ivars().brain.set((d.integerForKey(ns_string!("brain")).max(0) as usize).min(BRAINS.len() - 1));
+        self.ivars().brain.set((d.integerForKey(ns_string!("model")).max(0) as usize).min(BRAINS.len() - 1));
         self.ivars().speaker.set((d.integerForKey(ns_string!("voice")).max(0) as usize).min(VOICES.len() - 1));
         self.ivars().tuned.set(studio::load());
         self.ivars().stay.set(d.boolForKey(ns_string!("stayOpen")));
@@ -971,7 +996,7 @@ impl App {
             let ev = unsafe { e.as_ref() };
             let made = ev.CGEvent().map(|c| CGEvent::integer_value_field(Some(&c), CGEventField::EventSourceUserData)) == Some(mac::MARK);
             let page = || ev.window(MainThreadMarker::new().unwrap()).is_some_and(|w| app().ivars().webs.try_borrow().is_ok_and(|v| v.iter().any(|x| x.1.win == w)));
-            if !made && ev.r#type() == NSEventType::KeyDown { mac::key_pressed() }
+            if !made && ev.r#type() == NSEventType::KeyDown { mac::key_pressed(); if ev.keyCode() == 53 { app().esc() } }
             if !made && page() { app().left() }
             if made && !page() { std::ptr::null_mut() } else { e.as_ptr() }
         });
@@ -981,13 +1006,13 @@ impl App {
             // A click anywhere else, unless the Mac tools made it.
             let elsewhere = RcBlock::new(|e: std::ptr::NonNull<NSEvent>| {
                 let made = unsafe { e.as_ref() }.CGEvent().map(|c| CGEvent::integer_value_field(Some(&c), CGEventField::EventSourceUserData));
-                if made != Some(mac::MARK) { app().left() }
+                if made != Some(mac::MARK) { mac::clicked(); app().left() }
             });
             if let Some(m) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown, &elsewhere) { std::mem::forget(m) }
             // While the user types in any app, the Mac tools wait. Only the moment of a key is noted, not the key.
             let keys = RcBlock::new(|e: std::ptr::NonNull<NSEvent>| {
                 let made = unsafe { e.as_ref() }.CGEvent().map(|c| CGEvent::integer_value_field(Some(&c), CGEventField::EventSourceUserData));
-                if made != Some(mac::MARK) { mac::key_pressed() }
+                if made != Some(mac::MARK) { mac::key_pressed(); if unsafe { e.as_ref() }.keyCode() == 53 { app().esc() } }
             });
             if let Some(m) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &keys) { std::mem::forget(m) }
             unsafe { NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(self, sel!(otherApp:), Some(NSWorkspaceDidActivateApplicationNotification), None) };
@@ -1049,6 +1074,8 @@ impl App {
 
     fn hover(&self, on: bool) {
         let ui = self.ui();
+        self.ivars().over.set(on);
+        self.refit();
         for b in [&ui.new, &ui.copy, &ui.control, &ui.mode] {
             let to = if on { 1.0 } else { 0.0 };
             if reduce_motion() || test().is_some() { b.setAlphaValue(to) } else { unsafe { let a: Retained<AnyObject> = msg_send![&**b, animator]; let _: () = msg_send![&*a, setAlphaValue: to]; } }
@@ -1065,10 +1092,11 @@ impl App {
         let (pic, tip) = match (on, muted) {
             (true, true) => ("mic.slash.fill", format!("Unmute{key}")),
             (true, false) => ("mic.fill", format!("Mute{key}")),
-            _ => ("mic.fill", "Voice typing (⌘D)".to_string()),
+            _ => ("mic.fill", "Voice typing (⇧⌘D)".to_string()),
         };
         ui.mic.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(pic), Some(&NSString::from_str(&tip))).as_deref());
         ui.mic.setToolTip(Some(&NSString::from_str(&tip)));
+        self.disc_look();
         ui.mic.setContentTintColor(Some(&*if muted { NSColor::labelColor() } else if on || i.talking.get() == Talk::On { NSColor::labelColor() } else { NSColor::secondaryLabelColor() }));
         if hotkey::armed(hotkey::MUTE) != on && i.recording.get().is_none() { hotkey::set(hotkey::MUTE, settings::key(hotkey::MUTE).filter(|_| on).as_ref()); }
     }
@@ -1082,6 +1110,8 @@ impl App {
         let w = ui.status.cell().map_or(0.0, |c| c.cellSize().width).min(240.0);
         let f = ui.chev.frame();
         ui.chev.setFrame(rect(46.0 + w + 2.0, f.origin.y, 10.0, 10.0));
+        self.pill_news();
+        self.refit();
     }
 
     /// Shows something a web page wants from the user, while its agent waits. None if that window is out of sight.
@@ -1139,6 +1169,21 @@ impl App {
         self.front().is_some() || self.chat().turns.last().is_some_and(|t| t.0 == Who::Claude && !t.1.is_empty())
     }
 
+    fn live(&self) -> bool { let i = self.ivars(); self.busy() || i.talking.get() != Talk::Off || i.convo.get() != Convo::Off }
+
+    /// How tall the box should be: the bar alone, with its buttons, or with the chat.
+    fn tall(&self) -> f64 {
+        let (i, ui) = (self.ivars(), self.ui());
+        let more = self.has_more();
+        if more && !self.slim() { return BIG }
+        let bare = !more || (i.airy.get() && i.inside.get() && self.front().is_none());
+        let name = { let c = self.chat(); if c.task.is_some() { String::new() } else { agents::get(&c.agent).name } };
+        let calm = !i.over.get() && !self.live() && i.clips.borrow().is_empty() && ui.signin.isHidden() && ui.status.stringValue().to_string() == name;
+        if bare && calm { INPUT } else { SMALL }
+    }
+
+    fn refit(&self) { if self.tall() != self.ivars().goal.get() { self.place() } }
+
     /// Keeps the reading spot while the chat is shut.
     fn keep_spot(&self) {
         if self.slim() || self.ivars().height.get() != BIG { return }
@@ -1162,6 +1207,8 @@ impl App {
         self.ivars().aside.set(false);
         self.ivars().tuck.set(false);
         if self.ivars().inside.replace(true) { return }
+        // With answers on the screen, it opens as the bar alone, unless there is something only the chat can show.
+        if self.ivars().airy.get() { self.ivars().folded.set(self.front().is_none() && sky::brief(&self.chat().reply_now())) }
         if !self.ivars().folded.get() { self.pick_spot() }
         self.idle();
         self.place();
@@ -1264,8 +1311,8 @@ impl App {
     fn remember(&self, x: f64, top: f64) {
         self.ivars().top_left.set(Some((x, top)));
         let d = NSUserDefaults::standardUserDefaults();
-        d.setDouble_forKey(x, ns_string!("x"));
-        d.setDouble_forKey(top, ns_string!("top"));
+        d.setDouble_forKey(x, ns_string!("skyX"));
+        d.setDouble_forKey(top, ns_string!("skyTop"));
     }
 
     /// Sizes the box from its remembered top-left corner, kept fully on a screen.
@@ -1280,7 +1327,7 @@ impl App {
             ui.fold.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), Some(&NSString::from_str(tip))).as_deref());
             ui.fold.setToolTip(Some(&NSString::from_str(tip)));
         }
-        let h = if big { BIG } else { SMALL };
+        let h = self.tall();
         self.ivars().goal.set(h);
         if ui.panel.isVisible() && !reduce_motion() {
             self.run_fx();
@@ -1302,7 +1349,7 @@ impl App {
             ),
             None => {
                 let f = NSScreen::mainScreen(self.mtm()).map(|s| s.visibleFrame()).unwrap_or(rect(0.0, 0.0, 1280.0, 800.0));
-                (f.origin.x + (f.size.width - W) / 2.0, f.origin.y + f.size.height * 0.78 - h)
+                (f.origin.x + (f.size.width - W) / 2.0, f.origin.y + f.size.height - 8.0 - h)
             }
         };
         // Keep the top edge still while the height moves.
@@ -1327,6 +1374,7 @@ impl App {
     /// Keeps the glow around the box, and tells the Mac tools where the box is.
     fn sync(&self) {
         let ui = self.ui();
+        self.veil();
         let f = ui.panel.frame();
         let g = rect(f.origin.x - GLOW, f.origin.y - GLOW, f.size.width + 2.0 * GLOW, f.size.height + 2.0 * GLOW);
         if ui.glow.frame().size != g.size {
@@ -1359,10 +1407,7 @@ impl App {
             }
         }
         ui.glow.setFrame_display(g, true);
-        *mac::BOX.lock().unwrap() = ui.panel.isVisible().then(|| {
-            let top = NSScreen::screens(self.mtm()).firstObject().map(|s| s.frame().size.height).unwrap_or(0.0);
-            [f.origin.x, top - f.origin.y - f.size.height, f.size.width, f.size.height]
-        });
+        *mac::BOX.lock().unwrap() = ui.panel.isVisible().then(|| self.footprint());
     }
 
     /// Puts the box on screen without taking the keyboard from the app in use.
@@ -1560,6 +1605,7 @@ impl App {
         let (i, ui, still) = (self.ivars(), self.ui(), reduce_motion());
         let mut moving = false;
         self.listen();
+        self.sky_pump();
         // By the clock, not by the tick: when the Mac is busy, macOS slows timers down.
         let now = Instant::now();
         let n = i.tick.replace(Some(now)).map_or(1.0, |t| ((now - t).as_secs_f64() * 120.0).clamp(0.1, 30.0)); // in 120ths of a second
@@ -1589,6 +1635,7 @@ impl App {
         }
 
         // Rise into place on opening.
+        if self.sky().veiled.get() { i.rise.set(1.0) }
         if i.rise.get() < 1.0 {
             let r = if still { 1.0 } else { (i.rise.get() + n / 20.0).min(1.0) };
             i.rise.set(r);
@@ -1649,8 +1696,9 @@ impl App {
             };
             b.setFrame(rect(8.9 + k as f64 * 4.0, 18.0 - h / 2.0, 2.2, h));
         }
-        if voiced { i.level.set(i.level.get() * fade(0.97)) }
         CATransaction::commit();
+        self.orb_frame(t, live, voiced);
+        if voiced { i.level.set(i.level.get() * fade(0.97)) }
         moving |= live || (t < SWEEP && !still);
         if !moving {
             if let Some(t) = i.fx.borrow_mut().take() { t.invalidate() }
@@ -1698,10 +1746,12 @@ impl App {
         if i.just_do.get() && self.front().is_some() { self.next_question() }
     }
 
+    fn setup_model(&self) -> &'static str { BRAINS[self.ivars().brain.get()].1 }
+
     fn pick_brain(&self, n: usize) {
         self.stop();
         self.ivars().brain.set(n.min(BRAINS.len() - 1));
-        NSUserDefaults::standardUserDefaults().setInteger_forKey(n as isize, ns_string!("brain"));
+        NSUserDefaults::standardUserDefaults().setInteger_forKey(n as isize, ns_string!("model"));
         self.label_control();
         self.renew();
     }
@@ -1736,6 +1786,7 @@ impl App {
             if let Some(t) = c.turns.last_mut() { if t.0 == Who::Claude { t.1.clear() } }
             c.turns.push((Who::Action, format!("{title}\n{body}")));
             let turn = c.turns.len() - 1;
+            c.hands = true;
             c.pending.push_back(Pending { id: req, tool, input, turn });
         });
         self.next_question();
@@ -1767,6 +1818,7 @@ impl App {
         ui.question.setStringValue(&NSString::from_str(&format!("{title}?{more}")));
         ui.allow_all.setHidden(!group);
         self.say(id, "Waiting for you");
+        if self.ivars().airy.get() && self.ivars().inside.get() { self.ivars().folded.set(false); self.uncaption() }
         self.place();
         if self.slim() && id != self.open_id() { self.status(&format!("{} has a question", self.see(id, |c| agents::get(&c.agent).name).unwrap_or_default())) }
         if !self.ivars().inside.get() { self.come_back(false) } else if !ui.panel.isVisible() { self.present() }
@@ -1791,34 +1843,19 @@ impl App {
                 if yes { pr.allow(&p.id, &p.input) } else { pr.deny(&p.id) }
             }
         });
-        self.say(id, if yes { claude::doing(&p.tool) } else { "Working…" });
+        let own = p.input["doing"].as_str().map(|s| s.trim().trim_end_matches(['.', '…'])).filter(|s| !s.is_empty() && s.chars().count() <= 40).map(|s| format!("{s}…"));
+        self.say(id, if !yes { "Working…" } else { own.as_deref().unwrap_or(claude::doing(&p.tool)) });
         self.next_question();
     }
 
-    /// Gives the keyboard back to the app in use and moves off any spot about to be clicked.
+    /// Gives the keyboard back to the app in use. Only the glowing shape stays, off any spot about to be clicked.
     fn step_aside(&self, input: &Value) {
         let ui = self.ui();
-        if ui.panel.isKeyWindow() {
-            self.ivars().aside.set(true);
-            ui.panel.orderOut(None);
-            self.present();
-        }
-        let spots: Vec<_> = [mac::target(input, "x", "y"), mac::target(input, "x2", "y2")].into_iter().flatten().collect();
-        let Some(screen) = NSScreen::screens(self.mtm()).firstObject() else { return };
-        let (full, vis, f) = (screen.frame(), screen.visibleFrame(), ui.panel.frame());
-        let hits = |x: f64, y: f64| spots.iter().any(|&(sx, sy)| {
-            let sy = full.size.height - sy;
-            sx >= x && sx <= x + f.size.width && sy >= y && sy <= y + f.size.height
-        });
-        if hits(f.origin.x, f.origin.y) {
-            let (l, b) = (vis.origin.x + 20.0, vis.origin.y + 20.0);
-            let (r, t) = (vis.origin.x + vis.size.width - f.size.width - 20.0, vis.origin.y + vis.size.height - f.size.height - 20.0);
-            if let Some(&(x, y)) = [(r, b), (l, b), (r, t), (l, t)].iter().find(|(x, y)| !hits(*x, *y)) {
-                ui.panel.setFrameOrigin(NSPoint::new(x, y));
-                self.ivars().top_left.set(Some((x, y + f.size.height)));
-                self.sync();
-            }
-        }
+        if self.ivars().inside.get() { self.ivars().aside.set(true) }
+        if ui.panel.isKeyWindow() { ui.panel.orderOut(None); self.present() } else { self.sync() }
+        let steps = input["steps"].as_array().cloned().unwrap_or_else(|| vec![input.clone()]);
+        let spots: Vec<_> = steps.iter().flat_map(|s| [mac::target(s, "x", "y"), mac::target(s, "x2", "y2")]).flatten().collect();
+        if self.sky().veiled.get() { self.orb_dodge(&spots) }
     }
 
     // ---- voice ----
@@ -2067,7 +2104,7 @@ impl App {
                     self.stop();
                     self.end_convo();
                     if tuck { self.hide() }
-                } else if self.chat().active() {
+                } else if self.can_steer() { self.send() } else if self.chat().active() {
                     // One thing at a time: this goes when the present work is done.
                     i.queued.set(true);
                     self.ponder();
@@ -2128,6 +2165,15 @@ impl App {
     fn hide(&self) {
         self.end_convo();
         self.end_voice();
+        self.uncaption();
+        self.wipe();
+        if self.ivars().airy.get() && self.busy() && !self.sky().veiled.get() {
+            // Work goes on under the glowing shape, where it can be stopped.
+            self.ui().panel.orderOut(None);
+            self.ivars().inside.set(false);
+            self.place();
+            return self.present();
+        }
         self.ui().panel.orderOut(None);
         self.ivars().inside.set(false);
         self.plan_hint();
@@ -2158,12 +2204,12 @@ impl App {
             servers.push(("browser", browser::tools()));
             free.extend(browser::FREE.iter().map(|t| format!("mcp__browser__{t}")));
             // Two agents can't share one mouse, so only your own chats get it.
-            if !task { servers.push(("mac", mac::tools())) }
+            if !task { servers.push(("mac", mac::tools())); free.extend(mac::FREE.iter().map(|t| format!("mcp__mac__{t}"))) }
         }
         std::fs::create_dir_all(&a.folder).map_err(|e| format!("{} can't get to its folder, {}: {e}", a.name, a.folder.display()))?;
         let l = Launch {
             resume: session, system, cwd: a.folder, servers, free, extra: extra.map(|e| e.0),
-            model: if a.brain.is_empty() { BRAINS[self.ivars().brain.get()].1.into() } else { a.brain },
+            model: if a.brain.is_empty() { self.setup_model().into() } else { a.brain },
             tools: if control { "WebSearch,Bash,Read,Write,Edit,Glob,Grep" } else { "WebSearch" },
         };
         let gen = self.next();
@@ -2186,6 +2232,11 @@ impl App {
             self.set_text("");
             return if what.is_empty() { self.open_agent(&a.id) } else { let (_, more) = self.take_clips(); self.hand_over(&a, what + &more) };
         }
+        if self.can_steer() {
+            self.set_text("");
+            if self.ivars().convo.get() != Convo::Off { self.end_voice(); self.ponder() }
+            return self.steer(self.open_id(), q);
+        }
         if self.chat().active() {
             // One thing at a time: it stays in the box and goes when the present work is done.
             self.ivars().queued.set(true);
@@ -2194,12 +2245,16 @@ impl App {
         if let Some(r) = skills::wanted(&q) { return self.install(&q, r) }
         self.end_voice();
         self.set_text("");
-        self.ivars().folded.set(false);
+        self.uncaption();
+        self.wipe();
+        let reading = self.has_more() && !self.slim();
+        self.ivars().folded.set(self.ivars().airy.get() && !reading);
         self.ivars().follow.set(true);
         let id = self.open_id();
         let (names, more) = self.take_clips();
         self.edit(id, |c| {
             c.ok_all = false;
+            c.hands = false;
             c.pics = self.ivars().pics.take();
             c.turns.push((Who::Me, if names.is_empty() { q.clone() } else { format!("{q}\n+ {names}") }));
             c.turns.push((Who::Claude, String::new()));
@@ -2283,12 +2338,13 @@ impl App {
         let ui = self.ui();
         mac::DRAFT.store(ui.panel.isKeyWindow() && ui.input.stringValue().length() > 0 && !self.ivars().queued.get(), std::sync::atomic::Ordering::Relaxed);
         let held = mac::HELD.load(std::sync::atomic::Ordering::Relaxed) > 0;
-        if held != self.ivars().held.replace(held) { if held { self.status("Paused while you type") } else { self.idle() } }
+        if held != self.ivars().held.replace(held) { if held { self.status(if mac::MOUSED.load(std::sync::atomic::Ordering::Relaxed) { "Paused while you use the mouse" } else { "Paused while you type" }) } else { self.idle() } }
         while let Ok((gen, ev)) = self.ivars().rx.try_recv() {
             let id = self.ivars().chats.borrow().iter().find(|c| c.gen == gen).map(|c| c.id);
             if let Some(id) = id { changed |= self.happened(id, ev) && id == self.open_id() }
         }
         self.step_webs();
+        self.sky_pump();
         if changed { self.place(); self.render() }
         self.clock();
     }
@@ -2297,6 +2353,7 @@ impl App {
     fn happened(&self, id: u64, ev: Ev) -> bool {
         if !self.see(id, |c| c.busy && !c.turns.is_empty()).unwrap_or(false) { return false }
         match ev {
+            Ev::Done { .. } if self.see(id, |c| c.steer.is_some()).unwrap_or(false) => self.steered(id),
             Ev::Session(s) => { self.edit(id, |c| c.session = Some(s)); }
             Ev::Block => { self.edit(id, |c| if let Some(t) = c.turns.last_mut() { if t.0 == Who::Claude && !t.1.is_empty() { t.1.push_str("\n\n") } }); }
             Ev::Ask { id: req, tool, input } => self.asked(id, req, tool, input),
@@ -2309,6 +2366,7 @@ impl App {
                 });
                 self.say(id, "Writing…");
                 if id == self.open_id() && self.talks() { self.speak_along(false) }
+                if id == self.open_id() { self.caption_along(false) }
                 return true;
             }
             Ev::Searching => self.say(id, "Searching the web…"),
@@ -2334,12 +2392,31 @@ impl App {
         false
     }
 
+    /// It let go of what it was doing: now the new instruction goes, in the same chat.
+    fn steered(&self, id: u64) {
+        let Some(q) = self.edit(id, |c| {
+            c.busy = false;
+            c.pending.clear();
+            while c.turns.last().is_some_and(|t| t.0 != Who::Me && t.1.is_empty()) { c.turns.pop(); }
+            c.steer.take()
+        }).flatten() else { return };
+        if id != self.open_id() { // the user has gone to another chat since
+            self.edit(id, |c| { c.turns.push((Who::Me, q.clone())); c.turns.push((Who::Claude, String::new())) });
+            return self.deliver(id, q);
+        }
+        let typing = self.ui().input.stringValue().to_string();
+        self.set_text(&q);
+        self.send();
+        if !typing.is_empty() { self.set_text(&typing) }
+    }
+
     fn finish(&self, id: u64, error: Option<String>) {
         let mut signed_out = false;
         let failed = error.is_some();
         let again = self.edit(id, |c| {
             c.busy = false;
             c.ok_all = false;
+            c.steer = None;
             // A question that never got an answer has nothing left to show.
             for p in std::mem::take(&mut c.pending) { c.turns[p.turn].1.clear() }
             let e = error?;
@@ -2378,19 +2455,25 @@ impl App {
         if let Some(s) = self.see(id, |c| c.task.as_ref().map(|t| t.state)).flatten() {
             self.task_done(id, if s == State::Stopped { s } else if failed { State::Failed } else { State::Done });
         }
-        if here { self.idle() }
+        if here {
+            self.sky_pump();
+            self.pointer_away();
+            self.sky().dodge.set(None);
+            if signed_out && self.ivars().airy.get() { self.ivars().folded.set(false) }
+            self.idle();
+        }
         let aloud = here && self.talks();
         // Something to look at, not only to hear.
         if here && (failed || self.see(id, |c| { let r = c.reply_now(); r.contains("```") || r.contains("](") }).unwrap_or(false)) { self.ivars().tuck.set(false) }
         if mine && !aloud {
             // Done while you were elsewhere: come back into view, without taking the keyboard.
             self.come_back(false);
-            if (!here || self.slim()) && !self.busy() { self.status(&format!("{} {}", self.see(id, |c| agents::get(&c.agent).name).unwrap_or_default(), if failed { "ran into a problem" } else { "is done" })) }
+            if (!here || self.orbed() || (self.slim() && !self.ivars().airy.get())) && !self.busy() { self.status(&format!("{} {}", self.see(id, |c| agents::get(&c.agent).name).unwrap_or_default(), if failed { "ran into a problem" } else { "is done" })) }
         }
         self.buttons();
         if here || self.front().is_none() { self.place() }
         if here || signed_out { self.ui().signin.setHidden(!signed_out) }
-        if here { self.render() }
+        if here { self.render(); if !signed_out { self.caption_along(true) } }
         self.clock();
         if aloud {
             if failed { self.speak("Sorry, that didn't work. The details are in the box.") } else { self.speak_along(true) }
@@ -2471,6 +2554,22 @@ impl App {
         ui.tasks.setTitle(&NSString::from_str(&if live > 0 { format!(" {live}") } else { String::new() }));
         ui.tasks.setContentTintColor(Some(&*if live > 0 { NSColor::labelColor() } else { NSColor::secondaryLabelColor() }));
         if busy { ui.signin.setHidden(true) }
+        self.disc_look();
+        self.refit();
+    }
+
+    /// The disc talks with you, or stops the work while there is some.
+    fn disc_look(&self) {
+        let ui = self.ui();
+        let stops = self.busy() && self.ivars().convo.get() == Convo::Off;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        ui.orb_square.setHidden(!stops);
+        for b in &ui.orb_bars { b.setHidden(stops) }
+        CATransaction::commit();
+        let tip = NSString::from_str(if stops { "Stop" } else { "Talk with Updraft (⌘D)" });
+        ui.orb.setToolTip(Some(&tip));
+        ui.orb.setAccessibilityLabel(Some(&tip));
     }
 
     fn render(&self) {
@@ -2930,8 +3029,8 @@ impl App {
         };
         let opens = |f: &dyn Fn()| { let n = || menus::OPENED.load(std::sync::atomic::Ordering::Relaxed); let (b, t) = (n(), Instant::now()); f(); println!("menu open for {:.1}s", t.elapsed().as_secs_f64()); n() > b };
         let top = ui.content.bounds().size.height;
-        check("clicking the name opens the agents", opens(&|| click(70.0, top - 24.0)));
-        check("clicking beside it doesn't", !opens(&|| click(250.0, top - 24.0)));
+        check("clicking the name opens the agents", opens(&|| click(70.0, top - INPUT - 20.0)));
+        check("clicking beside it doesn't", !opens(&|| click(250.0, top - INPUT - 20.0)));
         check("the tasks button opens the tasks", opens(&|| unsafe { ui.tasks.performClick(None) }));
 
         let went = self.remove_agent("writer").unwrap_or_default();
@@ -2949,6 +3048,191 @@ impl App {
         NSApplication::sharedApplication(self.mtm()).terminate(None);
     }
 
+    /// The glowing shape, captions, drawings, the pointer, and changing its mind halfway.
+    fn skytest(&self, dir: &str) {
+        let (i, ui, s) = (self.ivars(), self.ui(), self.sky());
+        let check = |name: &str, ok: bool| println!("{} {name}", if ok { "PASS" } else { "FAIL" });
+        let ask = |q: &str| { self.set_text(q); self.send() };
+        let idle = || !self.busy();
+        let last = || self.chat().turns.last().map(|t| t.1.clone()).unwrap_or_default();
+        let tall = |h: f64| self.wait(2.0, || ui.panel.frame().size.height == h && i.height.get() == h);
+        let says = || ui.status.stringValue().to_string();
+        let pill = || s.pill_words().unwrap_or_default();
+        // A plain window of our own behind it, so nothing of the user's is in the pictures.
+        let mtm = self.mtm();
+        let back = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect(0.0, 0.0, 10.0, 10.0), NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, false) };
+        unsafe { back.setReleasedWhenClosed(false) };
+        back.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.35, 0.5, 0.68, 1.0)));
+        back.setLevel(floor());
+        let full = NSScreen::screens(mtm).firstObject().unwrap().frame();
+        let shot = |n: &str| {
+            self.wait(0.35, || false);
+            back.setFrame_display(rect(full.size.width / 2.0 - 480.0, full.size.height - 600.0, 960.0, 600.0), true);
+            back.orderWindow_relativeTo(NSWindowOrderingMode::Below, ui.glow.windowNumber());
+            let mut ids: Vec<isize> = [&*s.canvas as &NSWindow, &s.cap, &s.orb].iter().filter(|w| w.isVisible()).map(|w| w.windowNumber()).collect();
+            ids.extend([ui.panel.windowNumber(), ui.glow.windowNumber(), back.windowNumber()]);
+            println!("{n} {}", own_windows_png(&ids, &format!("{dir}/{n}.png")));
+            back.orderOut(None);
+        };
+        let leave = || { ui.panel.orderOut(None); self.present() };
+        let top = NSScreen::mainScreen(mtm).unwrap().visibleFrame();
+
+        i.airy.set(true);
+        self.show();
+        check("opens as one row", tall(INPUT));
+        let f = ui.panel.frame();
+        check("at the top, in the middle", (f.origin.x + W / 2.0 - top.origin.x - top.size.width / 2.0).abs() < 1.0 && (f.origin.y + INPUT - top.origin.y - top.size.height + 8.0).abs() < 1.0);
+        shot("sky-1-bar");
+        self.hover(true);
+        check("the mouse brings its buttons", tall(SMALL));
+        shot("sky-2-hover");
+        self.hover(false);
+        check("and they go again", tall(INPUT));
+
+        ask("nap");
+        check("the disc becomes a stop button while it works", !ui.orb_square.isHidden() && ui.orb_bars.iter().all(|b| b.isHidden()) && tall(SMALL));
+        shot("sky-3-working");
+        self.wait(10.0, idle);
+        check("a short answer shows on the screen, not in the chat", s.cap.isVisible() && *s.caption.borrow() == "rested" && ui.orb_square.isHidden() && tall(INPUT));
+        shot("sky-4-caption");
+        self.cap_click(NSPoint::new(100.0, 10.0));
+        check("a click on it opens the chat", !s.cap.isVisible() && tall(BIG));
+        self.fold();
+        ask("hello");
+        self.wait(10.0, idle);
+        check("a long answer opens the chat by itself", tall(BIG) && !s.cap.isVisible());
+
+        leave();
+        check("elsewhere, only the glowing shape is left", self.wait(1.0, || s.veiled.get()) && s.orb.isVisible() && ui.panel.alphaValue() == 0.0 && ui.panel.ignoresMouseEvents() && s.pill_words().is_none());
+        let o = s.orb.frame();
+        check("in the same place", (o.origin.x + o.size.width / 2.0 - f.origin.x - W / 2.0).abs() < 1.0 && (o.origin.y + o.size.height - f.origin.y - f.size.height).abs() < 1.0);
+        shot("sky-5-shape");
+        ask("nap");
+        self.wait(0.3, || false);
+        check("its pill says what it is doing", pill() == "Thinking…");
+        shot("sky-6-pill");
+        self.wait(10.0, idle);
+        check("the answer comes out under it", s.cap.isVisible() && *s.caption.borrow() == "rested" && s.cap.frame().origin.y < s.orb.frame().origin.y + 40.0);
+        check("the pill says it is done", pill() == "Updraft is done");
+        shot("sky-7-answer");
+        self.cap_click(NSPoint::new(8.0, s.cap.frame().size.height - 8.0));
+        check("its X takes it away", !s.cap.isVisible() && s.veiled.get());
+        ask("slow");
+        self.wait(1.0, || says() == "Writing…");
+        self.orb_near(0, true);
+        let w = s.orb.frame().size.width;
+        self.orb_down(NSPoint::new(0.0, 0.0));
+        self.orb_up(NSPoint::new(w / 2.0 + (w - 52.0) / 2.0 - 14.0, 20.0));
+        check("the pill's button stops it", idle() && says() == "Stopped" && s.veiled.get());
+        // Moving it.
+        self.orb_down(NSPoint::new(500.0, 500.0));
+        self.orb_drag(NSPoint::new(900.0, 480.0));
+        self.orb_up(NSPoint::new(5.0, 5.0));
+        let moved = s.orb.frame();
+        check("it can be moved, and stays there", (moved.origin.x + moved.size.width / 2.0 - full.size.width / 2.0 - 400.0).abs() < 2.0 && s.veiled.get());
+        let [x, y, w, h] = self.footprint();
+        self.orb_dodge(&[(x + w / 2.0, y + h / 2.0)]);
+        let [x2, y2, w2, h2] = self.footprint();
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        check("it gets out of the way of a click", !(cx >= x2 && cx <= x2 + w2 && cy >= y2 && cy <= y2 + h2) && *mac::BOX.lock().unwrap() == Some([x2, y2, w2, h2]));
+        s.dodge.set(None);
+        self.sync();
+        self.orb_down(NSPoint::new(0.0, 0.0));
+        self.orb_up(NSPoint::new(s.orb.frame().size.width / 2.0, 80.0));
+        check("a click on it opens the bar", !s.veiled.get() && !s.orb.isVisible() && i.inside.get() && !ui.panel.ignoresMouseEvents() && self.wait(1.0, || ui.panel.alphaValue() == 1.0));
+
+        // Drawing on the screen. Positions are in the picture Claude sees.
+        let (mx, my) = (640, 230);
+        ask(&format!(r#"use mac show {{"marks":[{{"shape":"circle","x":{mx},"y":{my},"text":"Click here"}},{{"shape":"box","x":{},"y":{},"x2":{},"y2":{},"color":"green","text":"Your files"}},{{"shape":"arrow","x":{},"y":{},"x2":{},"y2":{},"color":"blue","text":"Then this"}},{{"shape":"pointer","x":{},"y":{},"color":"red"}},{{"shape":"note","x":{},"y":{},"text":"Step 1 of 2, and a longer note that has to go over two lines","color":"yellow"}}]}}"#,
+            mx - 250, my - 40, mx - 130, my + 30, mx + 120, my + 90, mx + 200, my + 10, mx - 40, my + 90, mx - 240, my + 60));
+        self.wait(10.0, idle);
+        check("draws on the screen", self.wait(1.0, || s.shown.get() == 5) && s.canvas.isVisible() && s.canvas.ignoresMouseEvents() && last().contains("It's on the screen"));
+        self.uncaption();
+        shot("sky-8-marks");
+        ask(r#"use mac show {"clear":true}"#);
+        self.wait(10.0, idle);
+        check("and clears it", self.wait(1.0, || s.shown.get() == 0) && !s.canvas.isVisible());
+        ask(r#"use mac show {"marks":[{"shape":"star","x":1,"y":2}]}"#);
+        self.wait(10.0, idle);
+        check("says when it can't draw something", last().contains("There is no shape called star"));
+        ask(r##"use mac caption_look {"background":"green","text":"#000000"}"##);
+        self.wait(10.0, idle);
+        ask("nap");
+        self.wait(10.0, idle);
+        check("captions change colour when asked", *s.look.borrow() == ("green".to_string(), "#000000".to_string()));
+        shot("sky-9-green");
+        ask(r#"use mac do {"steps":[{"action":"wait","seconds":0},{"action":"sing"}]}"#);
+        self.wait(10.0, idle);
+        check("steps stop at the first that can't be done", last().contains("Step 2: there is no action called sing"));
+
+        // Its own pointer.
+        self.sky_pump();
+        sky::tell(sky::Cmd::Go { x: full.size.width / 2.0 + 60.0, y: 300.0, secs: 0.1 });
+        self.sky_pump();
+        check("its own pointer goes where it will click", s.at.get() == Some((full.size.width / 2.0 + 60.0, 300.0)) && s.canvas.isVisible());
+        sky::tell(sky::Cmd::Press);
+        self.wait(0.2, || false);
+        self.sky_pump();
+        shot("sky-10-pointer");
+        self.pointer_away();
+        check("and leaves when it is done", self.wait(2.0, || !s.canvas.isVisible()));
+
+        // Changing its mind.
+        ask("control");
+        check("a question brings the box back", self.wait(10.0, || self.front().is_some()) && tall(BIG) && !ui.bar.isHidden());
+        ask("actually do something else");
+        check("a new instruction goes at once", self.wait(5.0, || idle() && last().contains("actually do something else")) && self.front().is_none() && ui.bar.isHidden());
+        check("in the same chat", self.chat().session.as_deref() == Some("sess-1") && self.chat().turns.iter().rev().take(4).filter(|t| t.0 == Who::Me).count() == 2);
+        i.told.borrow_mut().clear();
+        self.converse();
+        self.take(Heard::Ready);
+        self.take(Heard::Last("control".into()));
+        self.wait(10.0, || self.front().is_some());
+        self.called(true);
+        self.take(Heard::Last("no, the other one".into()));
+        check("the same by voice", self.wait(5.0, || idle() && last().contains("no, the other one")) && i.convo.get() == Convo::Thinking && i.told.borrow().iter().any(|t| t.starts_with("say") && t.contains("the other one")));
+        self.end_convo();
+        ask("control");
+        self.wait(10.0, || self.front().is_some());
+        ask("wait what");
+        self.stop();
+        check("stopping while it changes course stops both", idle() && !self.wait(1.0, || self.busy()) && self.chat().steer.is_none());
+
+        // Esc twice.
+        leave();
+        ask("slow");
+        self.wait(2.0, || says() == "Writing…");
+        self.esc();
+        check("one Esc does nothing", !idle());
+        self.wait(1.2, || false);
+        self.esc();
+        check("nor does a second one much later", !idle());
+        self.esc();
+        check("two quick ones stop it", idle() && says() == "Stopped" && !s.cap.isVisible());
+
+        self.show();
+        ask("slow");
+        self.wait(2.0, || says() == "Writing…");
+        self.hide();
+        check("hiding it while it works leaves the shape", s.orb.isVisible() && !idle());
+        self.halt();
+        self.hide();
+        check("hiding it when idle leaves nothing", !s.orb.isVisible() && !ui.panel.isVisible() && !s.cap.isVisible() && !s.canvas.isVisible());
+        self.show();
+        check("and it comes back as the bar", self.wait(1.0, || ui.panel.alphaValue() == 1.0) && ui.glow.isVisible());
+        self.set_pace(2);
+        self.set_shape(1);
+        check("speed and colour are kept", sky::pace().0 == "Fast" && NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("pace")) == 2 && s.color_now() == 1);
+        sky::set_wishes("Always say please.");
+        self.renew();
+        ask("prompt");
+        self.wait(10.0, idle);
+        check("your own instructions reach Claude", last().contains("in their own words:\nAlways say please."));
+        self.set_pace(1);
+        self.set_shape(0);
+        NSApplication::sharedApplication(mtm).terminate(None);
+    }
+
     fn selftest(&self, dir: &str) {
         // Windows that sit behind others would otherwise get less time from macOS.
         std::mem::forget(NSProcessInfo::processInfo().beginActivityWithOptions_reason(NSActivityOptions::UserInitiated, ns_string!("test")));
@@ -2957,6 +3241,7 @@ impl App {
         if let Some(d) = dir.strip_prefix("look:") { return self.look(d) }
         if let Some(q) = dir.strip_prefix("live:") { return self.livetest(q) }
         if let Some(d) = dir.strip_prefix("team:") { return self.teamtest(d) }
+        if let Some(d) = dir.strip_prefix("sky:") { return self.skytest(d) }
         let ui = self.ui();
         let check = |name: &str, ok: bool| println!("{} {name}", if ok { "PASS" } else { "FAIL" });
         let ask = |s: &str| { ui.input.setStringValue(&NSString::from_str(s)); self.send() };
@@ -3039,7 +3324,7 @@ impl App {
         let f = ui.panel.frame();
         check("glow follows", ui.glow.isVisible() && ui.glow.frame().origin.x == f.origin.x - GLOW);
         check("empty strip drags, text field doesn't", self.can_drag_from(NSPoint::new(200.0, f.size.height - 6.0))
-            && !self.can_drag_from(NSPoint::new(60.0, f.size.height - 62.0)));
+            && !self.can_drag_from(NSPoint::new(60.0, f.size.height - 26.0)));
         self.wait(0.2, || false);
         self.hide();
         self.show();
@@ -3103,7 +3388,7 @@ impl App {
         let convo = || self.ivars().convo.get();
         let says = || ui.status.stringValue().to_string();
         let press_orb = || unsafe { self.ivars().told.borrow_mut().clear(); ui.orb.performClick(None) };
-        let both = [ui.panel.windowNumber(), ui.glow.windowNumber()];
+        let both = [ui.panel.windowNumber(), ui.glow.windowNumber(), self.sky().orb.windowNumber()];
         press_orb();
         check("talk button starts listening", convo() == Convo::Hearing && all() == "wake af_heart | start");
         self.take(Heard::Ready);
@@ -3315,6 +3600,10 @@ impl App {
             check("back to normal", studio::load() == studio::PLAIN && told() == "try af_heart");
         }
         self.extrastest(dir);
+        let brain = || self.setup_model();
+        let light = brain() == "claude-haiku-5-5";
+        self.pick_brain(2);
+        check("it thinks with Haiku 5.5 unless told otherwise", light && brain() == "opus" && { self.pick_brain(0); brain() == "claude-haiku-5-5" });
         ask("signedout");
         self.wait(20.0, idle);
         check("offers sign-in", !ui.signin.isHidden());
@@ -3363,7 +3652,7 @@ impl App {
         self.wait(20.0, idle);
         self.wait(0.6, || false);
         check("a reply while away stays collapsed and says so", ui.panel.frame().size.height == SMALL && title() == "Updraft is done");
-        press(70.0, SMALL - 24.0);
+        press(70.0, HEAD - 20.0);
         let v = || { let v = ui.text.visibleRect(); v.origin.y + v.size.height >= ui.text.frame().size.height - 12.0 };
         check("a click opens it at the new reply", tall(BIG) && title() == "Updraft" && v());
         ask("control");
@@ -3376,8 +3665,9 @@ impl App {
         self.decide(true);
         self.wait(10.0, idle);
         self.new_chat();
-        self.wait(1.0, || ui.panel.frame().size.height == SMALL);
-        check("new chat shrinks", ui.panel.frame().size.height == SMALL && ui.signin.isHidden());
+        self.hover(false);
+        self.wait(1.0, || ui.panel.frame().size.height == INPUT);
+        check("new chat shrinks to the bar alone", ui.panel.frame().size.height == INPUT && ui.signin.isHidden());
         self.hide();
         let now = words();
         let hidden = cpu(HINT_EVERY + 0.5);
@@ -3476,6 +3766,10 @@ fn main() {
     let (tx, rx) = channel();
     let this = App::alloc(mtm).set_ivars(Ivars {
         ui: OnceCell::new(),
+        sky: OnceCell::new(),
+        airy: Cell::new(false),
+        over: Cell::new(false),
+        last_esc: Cell::new(None),
         chats: RefCell::new(Vec::new()),
         open: Cell::new(0),
         count: Cell::new(0),

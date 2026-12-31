@@ -27,6 +27,9 @@ for line in sys.stdin:
             left -= 1; out(screen(f"again{n}")); continue
         ev({"type":"content_block_delta","delta":{"type":"text_delta","text":f"got {b}"}})
         out({"type":"result","is_error":False,"result":""}); continue
+    if m["type"] == "control_request" and m["request"]["subtype"] == "interrupt":
+        steps = []; left = 0
+        out({"type":"result","subtype":"error_during_execution","is_error":True,"result":""}); continue
     if m["type"] != "user": continue
     q = m["message"]["content"][0]["text"]; n += 1
     out({"type":"system","subtype":"init","session_id":"sess-1"})

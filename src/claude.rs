@@ -131,8 +131,11 @@ pub fn release(c: Claude) { std::thread::spawn(move || drop(c)); }
 pub struct Claude {
     child: Child,
     pipe: Pipe,
-    stop: Arc<AtomicBool>,
+    stop: Flag,
 }
+
+/// Tells the Mac tools to stop. Changing course swaps in a new one, so what was running stays stopped.
+type Flag = Arc<Mutex<Arc<AtomicBool>>>;
 
 impl Claude {
     /// Events are tagged with `gen`, so output of a stopped process can be ignored.
@@ -168,7 +171,7 @@ impl Claude {
             .spawn()
             .map_err(|e| format!("Couldn't start claude: {e}"))?;
         let pipe = Arc::new(Mutex::new(child.stdin.take().unwrap()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop: Flag = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         let errs = std::thread::spawn(move || {
@@ -196,7 +199,7 @@ impl Claude {
                                 if tx.send((gen, Ev::Call { req, server, msg: m.clone() })).is_err() { return }
                                 continue;
                             }
-                            let (p, st) = (p.clone(), st.clone());
+                            let (p, st) = (p.clone(), st.lock().unwrap().clone());
                             std::thread::spawn(move || {
                                 let r = crate::mac::answer(&v["request"]["message"], &st);
                                 reply(&p, &req, json!({"mcp_response": r}));
@@ -237,11 +240,17 @@ impl Claude {
         // A command that brings up or drives another app waits while the user types.
         let grabs = input["command"].as_str().is_some_and(|c| ["osascript", "open ", "cliclick"].iter().any(|k| c.contains(k)));
         if grabs && crate::mac::typing() {
-            let (p, st, id) = (self.pipe.clone(), self.stop.clone(), id.to_string());
+            let (p, st, id) = (self.pipe.clone(), self.stop.lock().unwrap().clone(), id.to_string());
             std::thread::spawn(move || { crate::mac::hold(&st); reply(&p, &id, yes) });
             return;
         }
         reply(&self.pipe, id, yes);
+    }
+
+    /// Ends what it is doing now, but not the chat: it answers with a result, and then takes the next message.
+    pub fn interrupt(&self) {
+        std::mem::replace(&mut *self.stop.lock().unwrap(), Arc::new(AtomicBool::new(false))).store(true, Relaxed);
+        let _ = write(&self.pipe, &json!({"type":"control_request","request_id":"interrupt","request":{"subtype":"interrupt"}}));
     }
 
     pub fn deny(&self, id: &str) {
@@ -252,7 +261,7 @@ impl Claude {
 impl Drop for Claude {
     /// Ask politely first, so claude can end any command it is running, then make sure.
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
+        self.stop.lock().unwrap().store(true, Relaxed);
         let pid = self.child.id();
         let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
         for _ in 0..15 {
@@ -267,6 +276,7 @@ impl Drop for Claude {
 pub fn doing(tool: &str) -> &'static str {
     if tool.starts_with("mcp__browser__") { return "Browsing…" }
     match tool.trim_start_matches("mcp__mac__") {
+        "do" => "Using your Mac…", "show" => "Showing you…",
         "screenshot" => "Looking…", "click" | "drag" => "Clicking…", "scroll" => "Scrolling…",
         "type_text" | "press_key" => "Typing…", "open_app" => "Opening an app…",
         "Read" | "Glob" | "Grep" => "Reading…", "Write" | "Edit" => "Writing a file…",
@@ -295,6 +305,12 @@ pub fn describe(tool: &str, input: &Value) -> (String, String) {
         "Write" => ("Write a file", format!("{}\n\n{}", g("file_path"), g("content"))),
         "Edit" => ("Change a file", format!("{}\n\nReplace:\n{}\n\nWith:\n{}{}", g("file_path"), g("old_string"), g("new_string"),
             if input["replace_all"] == true { "\n\n(everywhere in the file)" } else { "" })),
+        "mcp__mac__do" => ("Do this on your Mac", input["steps"].as_array().into_iter().flatten().enumerate().map(|(n, s)| {
+            let name = s["action"].as_str().unwrap_or("");
+            let (t, b) = describe(&format!("mcp__mac__{}", if name == "do" { "?" } else { name }), s);
+            format!("{}. {t}: {b}", n + 1)
+        }).collect::<Vec<_>>().join("\n")),
+        "mcp__mac__show" => ("Draw on your screen", raw()),
         "mcp__mac__screenshot" => ("Look at your screen", "Takes a picture of your main screen and sends it to Claude.".into()),
         "mcp__mac__click" => ("Click", format!("{} click at {}, {}{}", if input["button"] == "right" { "Right" } else { "Left" }, input["x"], input["y"],
             input["count"].as_i64().filter(|n| *n > 1).map(|n| format!(", {n} times")).unwrap_or_default())),
@@ -351,6 +367,11 @@ mod tests {
         assert_eq!((id.as_str(), tool.as_str()), ("r1", "Bash"));
         let (_, d) = describe(&tool, &input);
         assert!(d.contains("\\u{202e}; rm x") && d.contains("run_in_background"), "{d}");
+    }
+    #[test]
+    fn shows_every_step() {
+        let (t, b) = describe("mcp__mac__do", &json!({"steps":[{"action":"open_app","name":"Notes"},{"action":"type_text","text":"hi"}]}));
+        assert_eq!((t.as_str(), b.as_str()), ("Do this on your Mac", "1. Open an app: Notes\n2. Type: hi"));
     }
     #[test]
     fn spots_signed_out() {
